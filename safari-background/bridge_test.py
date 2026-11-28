@@ -131,11 +131,28 @@ class BridgeTest(unittest.TestCase):
             def host(argv, **kwargs):
                 frame = json.loads(kwargs["input"])
                 self.assertEqual((frame["operation"], frame["payload"]), (operation, {}))
+                self.assertNotIn("trace_front_window", frame)
+                self.assertEqual(kwargs["stderr"], subprocess.DEVNULL)
                 return subprocess.CompletedProcess(argv, 0, json.dumps({"v": 3, "id": frame["id"], **reply}).encode())
 
             with self.subTest(reply=reply), patch.object(bridge.subprocess, "run", side_effect=host) as run:
                 self.assertEqual(bridge.request(operation, {}, 5), expected)
                 run.assert_called_once()
+
+    def test_front_window_trace_only_changes_private_frame_and_stderr(self):
+        def host(argv, **kwargs):
+            frame = json.loads(kwargs["input"])
+            self.assertIs(frame["trace_front_window"], True)
+            self.assertEqual(frame["payload"], {})
+            self.assertIsNone(kwargs["stderr"])
+            reply = {"v": 3, "id": frame["id"], "status": "safari_window_unconfirmed"}
+            return subprocess.CompletedProcess(argv, 0, json.dumps(reply).encode())
+
+        with patch.object(bridge.subprocess, "run", side_effect=host) as run:
+            self.assertEqual(bridge.request("status", {}, 5, trace_front_window=True), {"status": "invalid_request"})
+            self.assertEqual(bridge.request("front_open_restore", {}, 5, trace_front_window=True),
+                             {"status": "safari_window_unconfirmed"})
+            run.assert_called_once()
 
     def test_uninstall_plan_requires_user_action_without_dispatch(self):
         with patch.object(bridge.subprocess, "run") as run:

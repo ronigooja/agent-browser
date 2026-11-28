@@ -48,7 +48,7 @@ def uninstall_plan():
     }
 
 
-def request(operation, payload, timeout):
+def request(operation, payload, timeout, *, trace_front_window=False):
     """Return Chrome-compatible result objects; never retry a possibly delivered write."""
     if operation in ("status", "list") and payload is None:
         payload = {}
@@ -58,9 +58,13 @@ def request(operation, payload, timeout):
     qualification = operation == "qualify_window"
     diagnostic = operation == "qualify_window_diagnose"
     front_window = operation == "front_open_restore"
+    if type(trace_front_window) is not bool or (trace_front_window and not front_window):
+        return {"status": "invalid_request"}
     if (qualification or diagnostic or front_window) and payload:
         return {"status": "invalid_request"}
     frame = {}
+    if trace_front_window:
+        frame["trace_front_window"] = True
     if not diagnostic:
         try:
             frame["profile"] = str(UUID(os.environ.get("AGENT_BROWSER_SAFARI_PROFILE", "")))
@@ -83,7 +87,8 @@ def request(operation, payload, timeout):
     except (TypeError, ValueError, RecursionError):
         return {"status": "invalid_request"}
     try:
-        out = subprocess.run([str(binary), "ipc"], input=data, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+        out = subprocess.run([str(binary), "ipc"], input=data, stdout=subprocess.PIPE,
+                             stderr=None if trace_front_window else subprocess.DEVNULL,
                              timeout=timeout + 0.5, check=True).stdout
         if not 0 < len(out) <= LIMIT + 1:
             raise ValueError

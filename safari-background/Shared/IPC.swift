@@ -89,6 +89,21 @@ enum IPC {
         return ["v": version, "id": id, "status": "safari_window_unconfirmed"]
     }
 
+    static func frontWindowTrace(_ answer: [String: Any]) -> [String: Any] {
+        guard let stage = answer["trace_stage"] as? String,
+              ["create_rejected", "snapshot_rejected", "postcheck_failed", "candidate",
+               "postcheck_error", "selection_changed"].contains(stage) else { return [:] }
+        var trace: [String: Any] = ["trace_stage": stage]
+        if let checks = integer(answer["trace_checks"]), (0...4095).contains(checks) {
+            trace["trace_checks"] = checks
+        }
+        return trace
+    }
+
+    static func withoutFrontWindowTrace(_ answer: [String: Any]) -> [String: Any] {
+        answer.filter { $0.key != "trace_stage" && $0.key != "trace_checks" }
+    }
+
     enum FrontGate: String, Codable { case ready, checking, authorized }
 
     struct Binding: Codable, Equatable {

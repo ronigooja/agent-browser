@@ -67,9 +67,13 @@ final class SafariWebExtensionHandler: NSObject, NSExtensionRequestHandling {
             if lease.qualificationArmID != nil {
                 lease.result = try IPC.json(IPC.qualificationAnswer(answer, id: id))
             } else if lease.frontGate != nil {
-                let clean = IPC.frontWindowAnswer(answer, id: id)
+                let traced = (try IPC.object(lease.request))["trace_front_window"] as? Bool == true
+                var clean = IPC.frontWindowAnswer(traced ? IPC.withoutFrontWindowTrace(answer) : answer, id: id)
                 let attempted = clean["status"] as? String != "safari_window_blocked"
                 guard !attempted || lease.frontGate == .authorized else { throw IPCError("result_rejected") }
+                if traced && attempted {
+                    clean.merge(IPC.frontWindowTrace(answer)) { original, _ in original }
+                }
                 lease.result = try IPC.json(clean)
             } else {
                 lease.result = try IPC.json(answer)
