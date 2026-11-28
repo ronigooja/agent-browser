@@ -466,6 +466,22 @@ class ServerTest(unittest.TestCase):
         token = result["candidate"]["candidate_token"]
         self.assertEqual(self.read("safari", mode="session_tab", candidate_token=token)["status"], "ok")
 
+    def test_read_follows_only_a_verified_redirect_in_a_new_tab(self):
+        final = "https://destination.test/new"
+        for browser, backend in (("safari", self.safari), ("chrome", self.chrome)):
+            for verified in (False, True):
+                with self.subTest(browser=browser, verified=verified):
+                    backend.tabs = []
+                    backend.opened = {"status": "ok", "created": True, "redirect_tracking": True,
+                                      "tab": tab(url=final), "ownership": "owned"}
+                    backend.pages = [{"status": "ok", "final_url": final, "text": "Destination", "redirected": verified}]
+                    result = self.read(browser)
+                    self.assertEqual(backend.calls[-1][1], {"ref": tab()["ref"], "expected_url": URL, "follow_redirects": True})
+                    if verified:
+                        self.assertEqual((result["status"], result["final_url"], result["redirected"]), ("ok", final, True))
+                    else:
+                        self.assertNotIn("text", result)
+
     def test_chrome_setup_adapter_stages_without_launching_and_does_not_pollute_stdout(self):
         class Bridge:
             def install(self, profile, *, open_settings):

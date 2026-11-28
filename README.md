@@ -2,6 +2,8 @@
 
 `agent_browser` is a local stdio MCP server for reading and operating on pages in the user's real Chrome or Safari profile. Both backends require their extension. There is no Apple Events backend, standalone CLI, or automatic foreground fallback. Chrome needs version 120 or later.
 
+Public background reads follow verified HTTP redirects in newly created tabs and return the final URL. Reused tabs, client-side navigation, and undocumented URL changes do not get this exception.
+
 ## Register the server
 
 Use Python 3.9+ and keep the checkout together. Configure a local stdio MCP named `agent_browser` with command `python3` and argument `/absolute/path/to/agent-browser/server.py`. In OpenCode:

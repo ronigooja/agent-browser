@@ -16,15 +16,23 @@ const viewportCrop = {x: 0, y: 0, width: 800, height: 600, viewport_width: 800, 
 
 async function harness({windows = [], grant = true, privateAccess = false, ignoreDocumentTarget = false,
   getAll, nativeMessage, checkPrivate, pageResult, captureImage, operationChangedDocument = false,
-  captureEvent, redirect, qualificationEvent, qualificationThrows = false, checkGrant, focusPageSignal = "valid", initiallySelected = true} = {}) {
+  captureEvent, redirect, createdRedirect, qualificationEvent, qualificationThrows = false, checkGrant, focusPageSignal = "valid", initiallySelected = true} = {}) {
   let scripts = 0, creates = 0, closes = 0, focuses = 0, captures = 0;
   const windowCreates = [];
   let frameId = documentId;
   let now = Date.now();
   const updates = [];
-  const events = () => ({addListener(callback) { this.fire = callback; }});
+  const events = () => {
+    const callbacks = [];
+    return {addListener(callback) { callbacks.push(callback); }, fire(...args) {
+      let response;
+      for (const callback of callbacks) response = callback(...args);
+      return response;
+    }};
+  };
   const onRemoved = events(), onActivated = events(), onFocusChanged = events(), onCommitted = events(), onCreated = events();
   const onUpdated = events(), onReplaced = events(), onDetached = events(), onAttached = events();
+  const requestStart = events(), requestRedirect = events(), requestDone = events(), requestError = events();
   const profile = randomUUID();
   const window = () => windows[0];
   const browser = {
@@ -42,10 +50,17 @@ async function harness({windows = [], grant = true, privateAccess = false, ignor
       get: async id => window()?.tabs.find(tab => tab.id === id),
       create: async ({url: target, active}) => {
         creates++;
-        const tab = {...existing, id: 2, active, url: target};
+        const tab = {...existing, id: 2, active, url: createdRedirect ?? target};
         // Safari returns value snapshots; a later create cannot mutate the prior one.
         windows = [{...window(), tabs: [...window().tabs.map(row => active ? {...row, active: false} : row), tab]}];
         if (active) onActivated.fire({tabId: tab.id});
+        if (createdRedirect) {
+          const event = {frameId: 0, tabId: tab.id, requestId: "initial", url: target};
+          requestStart.fire(event);
+          requestRedirect.fire({...event, statusCode: 302, redirectUrl: createdRedirect});
+          onCommitted.fire({...event, url: createdRedirect, documentId: frameId});
+          requestDone.fire(event);
+        }
         return tab;
       },
       update: async (id, properties) => {
@@ -97,13 +112,15 @@ async function harness({windows = [], grant = true, privateAccess = false, ignor
     webNavigation: {onBeforeNavigate: listener, onCommitted,
       getFrame: async ({tabId}) => ({url: window()?.tabs.find(tab => tab.id === tabId)?.url, documentId: frameId,
         parentFrameId: -1, errorOccurred: false})},
+    ...(createdRedirect ? {webRequest: {onBeforeRequest: requestStart, onBeforeRedirect: requestRedirect,
+      onCompleted: requestDone, onErrorOccurred: requestError}} : {}),
     scripting: {executeScript: async ({target, func, args}) => {
       scripts++;
       if (target.documentIds[0] !== frameId && !ignoreDocumentTarget) return [];
       const currentFrame = frameId;
       const result = func.name === "noDataMarker" ? true : args?.[0].kind ?
         (pageResult?.(args[0]) ?? {status: "ok", final_url: args[0].expectedURL,
-          ...(args[0].kind === "capture_geometry" ? {crop: viewportCrop} : {})}) : {status: "ok", final_url: url, text: "fixture"};
+           ...(args[0].kind === "capture_geometry" ? {crop: viewportCrop} : {})}) : {status: "ok", final_url: args?.[0]?.expectedURL ?? url, text: "fixture"};
       if (operationChangedDocument && args?.[0].kind) {
         frameId = randomUUID();
         onCommitted.fire({tabId: target.tabId, frameId: 0});
@@ -532,6 +549,17 @@ test("a matching guarded document can be read", async () => {
   assert.equal(read.status, "ok");
   assert.equal(read.text, "fixture");
   assert.equal(browser.counters().scripts, 3);
+});
+
+test("reads a verified initial 302 in the tab Safari just created", async () => {
+  const source = "http://source.test/old", final = "https://destination.test/new";
+  const browser = await harness({windows: windowWithTab(), createdRedirect: final});
+  const opened = await browser.call("open", {url: source});
+  assert.equal(opened.redirect_tracking, true);
+  const observed = await browser.call("read", {ref: opened.tab.ref, expected_url: source, follow_redirects: true});
+  assert.equal(observed.status, "ok");
+  assert.equal(observed.final_url, final);
+  assert.equal(observed.redirected, true);
 });
 
 test("does not create a window and only closes a newly owned inactive tab once", async () => {

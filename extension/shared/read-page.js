@@ -310,4 +310,89 @@ function readPage(options) {
 }
 
 var agentBrowserPageOperation = readPage;
-if (typeof module !== "undefined" && module.exports) module.exports = { readPage, agentBrowserPageOperation };
+// Observe only a bounded tab-creation attempt and its initial main-frame load.
+function createRedirectObserver(api, parseURL) {
+  const attempts = new Set();
+  const statuses = new Set([301, 302, 303, 307, 308]);
+  const events = [api.webRequest?.onBeforeRequest, api.webRequest?.onBeforeRedirect,
+    api.webRequest?.onCompleted, api.webRequest?.onErrorOccurred, api.webNavigation?.onCommitted];
+  if (!events.every(event => event?.addListener)) return () => null;
+  const networkURL = value => {
+    const url = parseURL(value);
+    if (!url) return null;
+    url.hash = "";
+    return url.href;
+  };
+  const dispatch = (kind, event) => {
+    if (event.frameId !== 0 || !Number.isSafeInteger(event.tabId) || event.tabId < 0) return;
+    for (const attempt of attempts) attempt.event(kind, event);
+  };
+  const filter = {urls: ["http://*/*", "https://*/*"], types: ["main_frame"]};
+  try {
+    for (const [index, kind] of ["start", "redirect", "done", "error", "commit"].entries()) {
+      const callback = event => dispatch(kind, event);
+      if (index < 4) events[index].addListener(callback, filter);
+      else events[index].addListener(callback);
+    }
+  } catch (_) { return () => null; }
+
+  return original => {
+    if (attempts.size >= 8) return null;
+    const source = networkURL(original);
+    let destination = source, request, commit, completionDocument, completed = false, hops = 0, failed = false, id;
+    const pending = [];
+    const stop = () => { attempts.delete(attempt); clearTimeout(timer); pending.length = 0; };
+    function apply(kind, event) {
+      const url = networkURL(event.url);
+      if (kind === "commit") {
+        if (commit || !url || typeof event.documentId !== "string" || event.transitionQualifiers?.includes("client_redirect")) failed = true;
+        else commit = {url, href: parseURL(event.url).href, documentId: event.documentId};
+      } else if (kind === "start") {
+        if (typeof event.requestId !== "string" || !event.requestId || !url || completed ||
+            (request === undefined ? url !== source || !!commit : event.requestId !== request || (url !== destination && url !== source))) failed = true;
+        else request = event.requestId;
+      } else if (!request || event.requestId !== request || completed) {
+        failed = true;
+      } else if (kind === "redirect") {
+        const target = networkURL(event.redirectUrl);
+        // WebKit reports the original request URL; Chromium reports the current hop.
+        if (commit || !statuses.has(event.statusCode) || (url !== destination && url !== source) || !target || ++hops > 16) failed = true;
+        else destination = target;
+      } else if (kind === "done") {
+        if (url !== destination && url !== source) failed = true;
+        else if (event.documentId && commit && event.documentId !== commit.documentId) failed = true;
+        else { completed = true; completionDocument = event.documentId; }
+      } else failed = true;
+    }
+    const attempt = {
+      event(kind, event) {
+        if (failed) return;
+        if (id !== undefined) { if (event.tabId === id) apply(kind, event); }
+        else if (pending.length < 64) pending.push([kind, event]);
+        else failed = true;
+        if (failed) stop();
+      },
+      attach(tabId) {
+        id = tabId;
+        for (const [kind, event] of pending) if (!failed && event.tabId === id) apply(kind, event);
+        pending.length = 0;
+        if (failed) stop();
+      },
+      inspect(tabURL, documentId) {
+        if (failed) return {failed: true};
+        if (!commit || (hops && !completed) || !tabURL || !documentId) return {pending: true};
+        if (commit.url !== destination || commit.href !== tabURL || commit.documentId !== documentId ||
+            (completionDocument && completionDocument !== documentId) || (!hops && commit.href !== original)) {
+          return {failed: true};
+        }
+        return {url: commit.href, redirected: hops > 0, documentId: commit.documentId};
+      },
+      stop,
+    };
+    const timer = setTimeout(() => { failed = true; stop(); }, 650000);
+    attempts.add(attempt);
+    return attempt;
+  };
+}
+
+if (typeof module !== "undefined" && module.exports) module.exports = { readPage, agentBrowserPageOperation, createRedirectObserver };

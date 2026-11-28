@@ -1,5 +1,7 @@
 importScripts("read-page.js");
 
+const observeRedirect = createRedirectObserver(chrome, httpURL);
+
 const host = "com.agent_browser.background";
 const reconnect = "reconnect-native-host";
 const version = 4;
@@ -105,6 +107,7 @@ function stateFor(connection) {
       for (const observe of captureObservers) observe("identity", undefined, id);
       const entry = refs.get(id);
       if (entry) {
+        entry.initialLoad?.stop();
         if (replaced) entry.adoption++;
         tabs.delete(entry.ref);
       }
@@ -158,18 +161,31 @@ const readStatuses = new Set([
 ]);
 
 async function guardedRead(state, data, expires) {
-  const expected = httpURL(data.expected_url).href;
+  let expected = httpURL(data.expected_url).href;
   const entry = state.tab(data.ref);
   const navigation = entry?.navigation;
   const before = await currentTab(state, entry);
+  let redirected = false, initialDocument;
+  if (data.follow_redirects) {
+    if (!entry?.initialLoad || entry.initialURL !== expected || !before) return changed();
+    const frame = await topDocument(entry.id);
+    const evidence = entry.initialLoad.inspect(httpURL(before.url)?.href, frame?.documentId);
+    if (evidence.pending) return {status: "page_loading"};
+    if (evidence.failed) return changed(observedURL(before));
+    expected = evidence.url;
+    redirected = evidence.redirected;
+    initialDocument = evidence.documentId;
+  }
   const mismatch = boundary(before, expected);
-  if (mismatch) return mismatch;
+  if (mismatch) return redirected && mismatch.status === "page_loading" ? {status: "page_loading"} : mismatch;
   const frame = await topDocument(entry.id);
   if (frame && frame.url !== expected) return changed(httpURL(frame.url));
   // Chrome 120+ supports both documentIds injection and webNavigation document IDs.
   // If a document ID is unavailable, never fall back to frame-only injection.
   if (!activeDocument(frame, expected)) return { status: "read_unavailable", final_url: expected };
-  if (!state.active() || state.tab(data.ref) !== entry || entry.navigation !== navigation) return changed();
+  if (!state.active() || state.tab(data.ref) !== entry || entry.navigation !== navigation ||
+      (initialDocument && frame.documentId !== initialDocument)) return changed();
+  if (data.follow_redirects && entry.initialLoad.inspect(httpURL(before.url)?.href, frame.documentId).url !== expected) return changed();
   if (Date.now() >= expires) return { status: "timeout" };
 
   let results;
@@ -188,7 +204,7 @@ async function guardedRead(state, data, expires) {
 
   const after = await currentTab(state, entry);
   const postMismatch = boundary(after, expected);
-  if (postMismatch) return postMismatch;
+  if (postMismatch) return redirected && postMismatch.status === "page_loading" ? {status: "page_loading"} : postMismatch;
   const postFrame = await topDocument(entry.id);
   if (!state.active() || state.tab(data.ref) !== entry || entry.navigation !== navigation || !activeDocument(postFrame, expected) ||
       postFrame.documentId !== frame.documentId) return changed(httpURL(postFrame?.url));
@@ -198,7 +214,8 @@ async function guardedRead(state, data, expires) {
   if (results.length !== 1 || results[0].documentId !== frame.documentId || results[0].frameId !== 0) return changed();
   if (probe?.status === "target_changed") return changed(httpURL(probe.document_url));
   if (!readStatuses.has(probe?.status) || (probe.status === "ok" && probe.final_url !== expected)) return changed();
-  return { ...probe, final_url: expected };
+  if (data.follow_redirects && entry.initialLoad.inspect(httpURL(after.url)?.href, postFrame.documentId).url !== expected) return changed();
+  return { ...probe, final_url: expected, ...(redirected ? {redirected: true} : {}) };
 }
 
 async function listTabs(state, expires) {
@@ -494,6 +511,7 @@ async function openBackground(state, target, expires) {
   const unavailable = { status: "window_snapshot_unavailable" };
   const events = [];
   let dispatched = false;
+  let initialLoad, keepLoad = false;
   const stop = state.observe((...event) => { if (events.length < 32) events.push(event); });
   try {
     const before = await snapshot();
@@ -509,6 +527,7 @@ async function openBackground(state, target, expires) {
     if (events.length || focused === undefined || (eligible.length && !selected)) return unavailable;
 
     dispatched = true;
+    initialLoad = observeRedirect(target.href);
     let tab;
     let windowId;
     if (window) {
@@ -524,6 +543,7 @@ async function openBackground(state, target, expires) {
     if (!regular(tab) || tab.windowId !== windowId || tab.active !== expectedActive ||
         (window && tab.highlighted !== false) || window?.tabs.some(item => item.id === tab.id) ||
         state.knows(tab.id)) return uncertain;
+    initialLoad?.attach(tab.id);
 
     const after = await snapshot();
     const destination = after.find(item => item.id === windowId);
@@ -542,13 +562,17 @@ async function openBackground(state, target, expires) {
         (!window && (after.length !== 1 || destination.tabs.length !== 1))) return uncertain;
 
     const description = state.describe(current, observedURL(current) ?? target);
-    if (!window) return { status: "ok", tab: description, created: true };
+    const entry = state.tab(description.ref);
+    const tracking = initialLoad ? {redirect_tracking: true} : {};
+    if (initialLoad) { entry.initialLoad = initialLoad; entry.initialURL = target.href; keepLoad = true; }
+    if (!window) return { status: "ok", tab: description, created: true, ...tracking };
     const ownership = crypto.randomUUID();
-    state.tab(description.ref).ownership = { token: ownership, windowId };
-    return { status: "ok", tab: description, created: true, ownership };
+    entry.ownership = { token: ownership, windowId };
+    return { status: "ok", tab: description, created: true, ownership, ...tracking };
   } catch (_) {
     return dispatched ? uncertain : unavailable;
   } finally {
+    if (!keepLoad) initialLoad?.stop();
     stop();
   }
 }
@@ -603,8 +627,9 @@ function validPayload(operation, data) {
     ["navigate", "activate", "close"].includes(data.kind) && (data.kind === "navigate" ? !!httpURL(data.url) : !("url" in data));
   if (operation === "find" || operation === "open" || operation === "front_open") return only("url") && !!httpURL(data.url);
   if (operation === "close") return only("ref", "ownership") && validToken(data.ref) && validToken(data.ownership);
-  return operation === "read" && only("ref", "expected_url", "selector", "wait_for_selector", "include_links") &&
+  return operation === "read" && only("ref", "expected_url", "selector", "wait_for_selector", "include_links", "follow_redirects") &&
     validToken(data.ref) && !!httpURL(data.expected_url) &&
+    (!("follow_redirects" in data) || data.follow_redirects === true) &&
     (!("selector" in data) || selector(data.selector)) &&
     (!("wait_for_selector" in data) || selector(data.wait_for_selector)) &&
     (!("include_links" in data) || typeof data.include_links === "boolean");

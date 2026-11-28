@@ -125,6 +125,7 @@ class Owned:
     request_url: str
     ref: str
     marker: str
+    redirect_tracking: bool = False
 
 
 class BrowserService:
@@ -263,13 +264,17 @@ class BrowserService:
             state = self.request(browser, "wake")
         if state["status"] != "ok":
             return blocker(browser, state)
-        tabs, failure = self.find(browser, url, include_private=mode == "session_tab")
+        redirect_tracking = bool(owned and owned.redirect_tracking)
+        tabs, failure = ([], None) if redirect_tracking else self.find(browser, url, include_private=mode == "session_tab")
         if failure:
             return failure
         if mode != "session_tab":
             tabs = [tab for tab in tabs if not tab.private]
         created = owned is not None
-        if candidate or owned:
+        if redirect_tracking:
+            # The original URL is now a navigation anchor, not necessarily the tab's address.
+            tab = Tab(owned.ref, url, "")
+        elif candidate or owned:
             pinned_ref = candidate[3] if candidate else owned.ref
             tab = next((tab for tab in tabs if tab.ref == pinned_ref), None)
             if tab is None:
@@ -308,22 +313,25 @@ class BrowserService:
                     raise ValueError("Invalid open response")
                 if created and any(existing.ref == tab.ref for existing in tabs):
                     return mismatch(browser, "created_tab_already_present")
+                redirect_tracking = created and opened.get("redirect_tracking") is True
                 fields["tab_disposition"] = "created" if created else "reused"
                 if created:
                     marker = opened.get("ownership")
                     if isinstance(marker, str) and 0 < len(marker) <= 4096:
-                        token = self.owned.issue(scope, Owned(browser, url, tab.ref, marker))
+                        token = self.owned.issue(scope, Owned(browser, url, tab.ref, marker, redirect_tracking))
                         if token:
                             fields["cleanup_token"] = token
                     if "cleanup_token" not in fields:
                         fields["cleanup_note"] = "The created tab cannot be safely identified for automated cleanup; leave it open."
                 reason = url_mismatch(tab.url, expected, policy)
-                if reason:
+                if reason and not redirect_tracking:
                     return mismatch(browser, reason, tab.url, "target_changed" if created else "reused_tab_mismatch")
-        return self.read_tab(args, browser, url, expected, policy, tab, created, candidate is not None)
+        return self.read_tab(args, browser, url, expected, policy, tab, created, candidate is not None, redirect_tracking)
 
-    def read_tab(self, args, browser, url, expected, policy, tab, created, confirmed):
-        payload = {"ref": tab.ref, "expected_url": tab.url}
+    def read_tab(self, args, browser, url, expected, policy, tab, created, confirmed, redirect_tracking=False):
+        payload = {"ref": tab.ref, "expected_url": url if redirect_tracking else tab.url}
+        if redirect_tracking:
+            payload["follow_redirects"] = True
         payload.update({key: args[key] for key in ("selector", "wait_for_selector", "include_links") if key in args})
         content_deadline = self.clock() + CONTENT_TIMEOUT
         passive_deadline = None
@@ -332,14 +340,15 @@ class BrowserService:
             page = self.request(browser, "read", payload, min(REQUEST_TIMEOUT, max(0.001, deadline - self.clock())))
             status = page["status"]
             observed = page.get("final_url", page.get("document_url"))
-            if observed is not None and observed != payload["expected_url"]:
+            verified_redirect = redirect_tracking and page.get("redirected") is True and sanitized_url(observed) is not None
+            if not verified_redirect and observed is not None and observed != payload["expected_url"]:
                 reason = url_mismatch(observed, expected, policy)
                 if reason and not (status == "target_changed" and created and observed in ("", "about:blank")):
                     return mismatch(browser, reason, observed)
                 if status != "target_changed":
                     return mismatch(browser, "document_url_changed", observed)
             if status == "target_changed":
-                if confirmed or self.clock() >= content_deadline:
+                if redirect_tracking or confirmed or self.clock() >= content_deadline:
                     return mismatch(browser, "document_url_changed", observed)
                 # Renew the exact document guard only on the same transport ref. A newly
                 # created tab can temporarily have a blank document while loading.
@@ -356,7 +365,7 @@ class BrowserService:
                 payload["expected_url"] = current.url
                 deadline, interval = content_deadline, 0.25
             elif status == "ok":
-                if page.get("final_url") != payload["expected_url"]:
+                if not verified_redirect and url_mismatch(page.get("final_url"), url_key(payload["expected_url"]), "exact"):
                     return mismatch(browser, "document_url_changed", observed)
                 fields = page_output(page, args.get("include_links", False))
                 if fields is None:
@@ -365,7 +374,7 @@ class BrowserService:
                         return result(status, browser, PAGE_MESSAGES[status])
                     deadline, interval = content_deadline, 0.25
                 else:
-                    return result("ok", browser, **fields)
+                    return result("ok", browser, **fields, **({"redirected": True} if verified_redirect else {}))
             elif status == "passive_challenge":
                 if passive_deadline is None:
                     passive_deadline = self.clock() + PASSIVE_TIMEOUT
@@ -374,7 +383,8 @@ class BrowserService:
                     status == "content_not_ready" and "wait_for_selector" in args):
                 deadline, interval = content_deadline, 0.25
             elif status in PAGE_MESSAGES:
-                return result(status, browser, PAGE_MESSAGES[status])
+                return result(status, browser, PAGE_MESSAGES[status],
+                              **({"final_url": sanitized_url(observed), "redirected": True} if verified_redirect else {}))
             else:
                 return blocker(browser, page)
             remaining = deadline - self.clock()
