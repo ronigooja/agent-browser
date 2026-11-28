@@ -8,7 +8,7 @@ const vm = require("node:vm");
 const script = fs.readFileSync(path.join(__dirname, "../chrome-background/extension/background.js"), "utf8");
 const shared = fs.readFileSync(path.join(__dirname, "../extension/shared/read-page.js"), "utf8");
 const noop = { addListener() {} };
-const protocol = 4;
+const protocol = 5;
 const png = "data:image/png;base64,iVBORw0KGgo=";
 
 function production(initialTabs = [{ id: 1, url: "https://other.test/" }]) {
@@ -197,10 +197,55 @@ test("setup and page operations refuse missing all-site access without opening a
   const browser = production();
   browser.setAllSites(false);
   assert.equal((await browser.request("status")).status, "permission_required");
-  assert.equal((await browser.request("open", { url: browser.url })).status, "permission_required");
+  assert.equal((await browser.request("open", { url: browser.url, window_ref: null })).status, "permission_required");
   assert.deepEqual(browser.calls.create, []);
   browser.setAllSites(true);
   assert.equal((await browser.request("status")).status, "ok");
+});
+
+async function open(browser) {
+  const snapshot = await browser.request("window_snapshot");
+  if (snapshot.status !== "ok") return snapshot;
+  return browser.request("open", { url: browser.url, window_ref: snapshot.windows[0]?.ref ?? null });
+}
+
+test("window snapshots expose only regular windows and open uses exactly the selected reference once", async () => {
+  const browser = production([{ id: 1 }, { id: 2, windowId: 2, active: true, highlighted: true }]);
+  browser.windows([{ id: 1, type: "normal", incognito: false, focused: true },
+    { id: 2, type: "normal", incognito: false, focused: false },
+    { id: 3, type: "popup", incognito: false, focused: false }]);
+  const snapshot = await browser.request("window_snapshot");
+  assert.equal(snapshot.status, "ok");
+  assert.equal(snapshot.can_create_window, false);
+  assert.deepEqual(snapshot.windows.map(({ focused, ready }) => ({ focused, ready })),
+    [{ focused: true, ready: true }, { focused: false, ready: true }]);
+  assert.equal(snapshot.last_focused_ref, snapshot.windows[0].ref);
+  const ref = snapshot.windows[1].ref;
+  assert.ok(ref.length > 0 && ref.length <= 128);
+  assert.equal((await browser.request("open", { url: browser.url, window_ref: ref })).status, "ok");
+  assert.equal(browser.calls.create[0].windowId, 2);
+  assert.equal((await browser.request("open", { url: browser.url, window_ref: ref })).status, "window_snapshot_unavailable");
+  assert.equal(browser.calls.create.length, 1);
+});
+
+test("window references expire, invalidate on replacement and cannot authorize null with existing windows", async () => {
+  const browser = production();
+  assert.equal((await browser.request("open", { url: browser.url })).status, "invalid_request");
+  assert.equal((await browser.request("open", { url: browser.url, window_ref: "x".repeat(129) })).status, "invalid_request");
+  let snapshot = await browser.request("window_snapshot");
+  assert.equal((await browser.request("open", { url: browser.url, window_ref: null })).status, "window_snapshot_unavailable");
+  snapshot = await browser.request("window_snapshot");
+  browser.events.windowRemoved(1);
+  assert.equal((await browser.request("open", { url: browser.url, window_ref: snapshot.windows[0].ref })).status, "window_snapshot_unavailable");
+  snapshot = await browser.request("window_snapshot");
+  browser.advance(10000);
+  assert.equal((await browser.request("open", { url: browser.url, window_ref: snapshot.windows[0].ref })).status, "window_snapshot_unavailable");
+  browser.windows([]);
+  snapshot = await browser.request("window_snapshot");
+  assert.equal(snapshot.can_create_window, true);
+  browser.windows([{ id: 2, type: "popup", incognito: false, focused: true }]);
+  assert.equal((await browser.request("open", { url: browser.url, window_ref: null })).status, "window_snapshot_unavailable");
+  assert.deepEqual(browser.calls.create, []);
 });
 
 async function captureTab(browser, extra = {}) {
@@ -402,22 +447,17 @@ test("find returns same origin and path candidates with generation-scoped refere
   const found = await browser.request("find", { url: "https://EXAMPLE.COM:443" });
   assert.deepEqual(found.tabs.map(tab => tab.url), [browser.url, browser.url + "?added=1"]);
   assert.notEqual(found.tabs[0].ref, found.tabs[1].ref);
-  const reused = await browser.request("open", { url: browser.url });
-  assert.deepEqual(reused, { status: "ok", tab: found.tabs[0], created: false });
-  assert.deepEqual(await browser.request("close", { ref: reused.tab.ref, ownership: webcrypto.randomUUID() }),
-    { status: "cleanup_unconfirmed" });
-  assert.deepEqual(browser.calls.remove, []);
   browser.reconnect();
   assert.notEqual((await browser.request("find", { url: browser.url })).tabs[0].ref, found.tabs[0].ref);
 });
 
 test("created tabs preserve selection and focus and only one cleanup attempt is allowed", async () => {
   const browser = production();
-  const opened = await browser.request("open", { url: browser.url });
+  const opened = await open(browser);
   assert.equal(opened.created, true);
   assert.equal(browser.tabs.get(1).active, true);
   assert.equal(browser.tabs.get(42).active, false);
-  assert.equal(browser.calls.snapshot.length, 2);
+  assert.equal(browser.calls.snapshot.length, 3);
   assert.deepEqual(browser.calls.create, [{ windowId: 1, url: browser.url, active: false }]);
   const payload = { ref: opened.tab.ref, ownership: opened.ownership };
   browser.failClose();
@@ -440,7 +480,7 @@ test("cleanup ownership is irrevocably relinquished on tab selection or adoption
     b => b.events.update(42, { groupId: 3 }),
   ]) {
     const browser = production();
-    const opened = await browser.request("open", { url: browser.url });
+    const opened = await open(browser);
     assert.equal(opened.status, "ok");
     adopt(browser); // The tab looks inactive and in the original window again by cleanup time.
     const payload = { ref: opened.tab.ref, ownership: opened.ownership };
@@ -452,7 +492,7 @@ test("cleanup ownership is irrevocably relinquished on tab selection or adoption
 test("cleanup refuses insufficient or changed final tab state even without an event", async () => {
   for (const override of [{ active: true }, { active: undefined }, { highlighted: true }, { windowId: 2 }, { incognito: true }]) {
     const browser = production();
-    const opened = await browser.request("open", { url: browser.url });
+    const opened = await open(browser);
     Object.assign(browser.tabs.get(42), override);
     const payload = { ref: opened.tab.ref, ownership: opened.ownership };
     assert.equal((await browser.request("close", payload)).status, "cleanup_unconfirmed");
@@ -471,7 +511,7 @@ test("cleanup detects adoption and identity races during asynchronous checks", a
     ["removeTab", b => b.events.replace(99, 42), "cleanup_unconfirmed", [42]],
   ]) {
     const browser = production();
-    const opened = await browser.request("open", { url: browser.url });
+    const opened = await open(browser);
     browser.hooks[hook] = () => change(browser);
     assert.equal((await browser.request("close", { ref: opened.tab.ref, ownership: opened.ownership })).status, status);
     assert.deepEqual(browser.calls.remove, removals);
@@ -487,14 +527,14 @@ test("background open returns uncertainty without ownership or fallback on chang
     b => b.events.activate({ tabId: 42, windowId: 1 }),
     b => b.events.replace(99, 42),
     b => b.events.focus(-1),
-    b => { b.hooks.snapshot = count => { if (count === 2) b.events.activate({ tabId: 42, windowId: 1 }); }; },
+    b => { b.hooks.snapshot = count => { if (count === 3) b.events.activate({ tabId: 42, windowId: 1 }); }; },
     b => b.windows([{ id: 1, type: "normal", incognito: false, focused: false }]),
-    b => { b.hooks.snapshot = count => { if (count === 2) throw Error("lost snapshot"); }; },
+    b => { b.hooks.snapshot = count => { if (count === 3) throw Error("lost snapshot"); }; },
     b => { throw Error("unknown create outcome"); },
   ]) {
     const browser = production();
     browser.hooks.createTab = () => race(browser);
-    assert.deepEqual(await browser.request("open", { url: browser.url }), { status: "open_unconfirmed" });
+    assert.deepEqual(await open(browser), { status: "open_unconfirmed" });
     assert.deepEqual(browser.calls.create, [{ windowId: 1, url: browser.url, active: false }]);
     assert.deepEqual(browser.calls.remove, []);
   }
@@ -508,7 +548,7 @@ test("background open does not write when the pre-open selection or focus cannot
   ]) {
     const browser = production();
     invalidate(browser);
-    assert.deepEqual(await browser.request("open", { url: browser.url }), { status: "window_snapshot_unavailable" });
+    assert.deepEqual(await open(browser), { status: "window_snapshot_unavailable" });
     assert.deepEqual(browser.calls.create, []);
   }
 });
@@ -516,13 +556,13 @@ test("background open does not write when the pre-open selection or focus cannot
 test("zero-window open verifies the sole new window remains unfocused and grants no active-tab cleanup", async () => {
   const browser = production([]);
   browser.windows([]);
-  const opened = await browser.request("open", { url: browser.url });
+  const opened = await open(browser);
   assert.equal(opened.status, "ok");
   assert.equal(opened.created, true);
   assert.equal(opened.tab.url, browser.url);
   assert.equal("ownership" in opened, false);
   assert.equal(browser.tabs.get(43).active, true);
-  assert.equal(browser.calls.snapshot.length, 2);
+  assert.equal(browser.calls.snapshot.length, 3);
   assert.deepEqual(browser.calls.create, [{ url: browser.url, type: "normal", incognito: false, focused: false }]);
   assert.equal((await browser.request("close", { ref: opened.tab.ref, ownership: webcrypto.randomUUID() })).status, "cleanup_unconfirmed");
   assert.deepEqual(browser.calls.remove, []);
@@ -539,7 +579,7 @@ test("zero-window focus changes or inconclusive observations never trigger a fal
     const browser = production([]);
     browser.windows([]);
     browser.hooks.createWindow = window => race(browser, window);
-    assert.deepEqual(await browser.request("open", { url: browser.url }), { status: "open_unconfirmed" });
+    assert.deepEqual(await open(browser), { status: "open_unconfirmed" });
     assert.deepEqual(browser.calls.create, [{ url: browser.url, type: "normal", incognito: false, focused: false }]);
     assert.deepEqual(browser.calls.remove, []);
   }
@@ -548,17 +588,17 @@ test("zero-window focus changes or inconclusive observations never trigger a fal
 test("an ineligible visible window is not treated as zero windows", async () => {
   const browser = production([]);
   browser.windows([{ id: 1, type: "popup", incognito: false, focused: true }]);
-  assert.deepEqual(await browser.request("open", { url: browser.url }), { status: "no_regular_window" });
+  assert.deepEqual(await open(browser), { status: "window_snapshot_unavailable" });
   assert.deepEqual(browser.calls.create, []);
 });
 
 test("close reports success once and never closes a replacement tab", async () => {
   const browser = production();
-  const opened = await browser.request("open", { url: browser.url });
+  const opened = await open(browser);
   const payload = { ref: opened.tab.ref, ownership: opened.ownership };
   assert.equal((await browser.request("close", payload)).status, "closed");
   assert.equal((await browser.request("close", payload)).status, "cleanup_tab_not_found");
-  const newer = await browser.request("open", { url: browser.url });
+  const newer = await open(browser);
   browser.events.replace(42, 42);
   assert.equal((await browser.request("close", { ref: newer.tab.ref, ownership: newer.ownership })).status, "cleanup_tab_not_found");
   assert.deepEqual(browser.calls.remove, [42]);

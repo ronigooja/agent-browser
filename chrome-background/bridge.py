@@ -25,8 +25,8 @@ HOST = "com.agent_browser.background"
 CHROME = Path.home() / "Library/Application Support/Google/Chrome"
 INSTALL = Path.home() / "Library/Application Support/agent-browser/chrome-background"
 LIMIT = 65536
-PROTOCOL = 4
-OPERATIONS = {"status", "find", "open", "read", "close", "list", "page", "tab", "front_open", "capture", "capture_chunk", "uninstall"}
+PROTOCOL = 5
+OPERATIONS = {"status", "find", "window_snapshot", "open", "read", "close", "list", "page", "tab", "front_open", "capture", "capture_chunk", "uninstall"}
 WAKE_WAIT = 2
 WAKE_POLL = 0.05
 
@@ -240,12 +240,11 @@ def request(operation, payload, timeout):
             client.sendall(data)
             reply = receive(client.fileno(), deadline)
             if type(reply.get("v")) is not int or reply["v"] != PROTOCOL or reply.get("id") != message_id:
-                # A v1 host rejects the request itself; a v1 worker may instead
-                # reject it behind a newer host. Neither needs a replay or probe.
-                old_host_or_worker = (type(reply.get("v")) is int and 1 <= reply["v"] < PROTOCOL
-                                      and reply.get("id") == message_id
-                                      and reply.get("status") in ("invalid_request", "protocol_mismatch"))
-                if old_host_or_worker or ("v" not in reply and "error" in reply):
+                # A mismatched host or worker rejects before dispatch; never replay.
+                mismatch = (type(reply.get("v")) is int and reply["v"] > 0 and reply.get("id") == message_id
+                            and (reply.get("status") == "protocol_mismatch"
+                                 or (reply["v"] < PROTOCOL and reply.get("status") == "invalid_request")))
+                if mismatch or ("v" not in reply and "error" in reply):
                     if operation == "close":
                         return {"status": "cleanup_instance_changed"}
                     return {"status": "disconnected", "update_required": True}

@@ -4,7 +4,7 @@ const observeRedirect = createRedirectObserver(chrome, httpURL);
 
 const host = "com.agent_browser.background";
 const reconnect = "reconnect-native-host";
-const version = 4;
+const version = 5;
 const frameLimit = 65536;
 const captureGrant = { origins: ["<all_urls>"] };
 const captureChunkLimit = 48000;
@@ -41,6 +41,8 @@ function stateFor(connection) {
   const tabs = new Map();
   const observers = new Set();
   const captureObservers = new Set();
+  let windowSnapshot;
+  let snapshotSequence = 0;
   let transfer;
   function clearImage() {
     if (transfer) clearTimeout(transfer.timer);
@@ -60,7 +62,25 @@ function stateFor(connection) {
       return () => captureObservers.delete(fn);
     },
     notify(kind, windowId, tabId) {
+      if (kind === "window_removed" || kind === "window_created") {
+        windowSnapshot = undefined;
+        for (const observe of observers) observe(kind, windowId, tabId);
+      }
       for (const observe of captureObservers) observe(kind, windowId, tabId);
+    },
+    beginWindowSnapshot() { windowSnapshot = undefined; return ++snapshotSequence; },
+    saveWindowSnapshot(sequence, windows, empty) {
+      if (sequence !== snapshotSequence) return null;
+      const entries = windows.map(window => ({ id: window.id, ref: crypto.randomUUID() }));
+      windowSnapshot = { windows: entries, empty, expires: Date.now() + 10000 };
+      return entries;
+    },
+    consumeWindowSnapshot(ref) {
+      const snapshot = windowSnapshot;
+      windowSnapshot = undefined;
+      if (!snapshot || Date.now() >= snapshot.expires) return undefined;
+      if (ref === null) return snapshot.empty ? null : undefined;
+      return snapshot.windows.find(window => window.ref === ref)?.id;
     },
     beginCapture() {
       if (captureInFlight || transfer) return false;
@@ -85,6 +105,7 @@ function stateFor(connection) {
     },
     clearImage,
     changed(kind, windowId, tabId) {
+      windowSnapshot = undefined;
       for (const observe of observers) observe(kind, windowId, tabId);
       for (const observe of captureObservers) observe(kind, windowId, tabId);
       const entry = refs.get(tabId);
@@ -471,7 +492,7 @@ async function frontOpen(state, data, expires) {
   finally { stop(); }
 }
 
-async function findOrOpen(state, operation, data, expires) {
+async function findTabs(state, data, expires) {
   const target = httpURL(data.url);
   const tabs = await chrome.tabs.query({ windowType: "normal" });
   if (!state.active()) return { status: "disconnected" };
@@ -480,14 +501,10 @@ async function findOrOpen(state, operation, data, expires) {
   for (const tab of tabs) {
     if (!regular(tab)) continue;
     const url = observedURL(tab);
-    if (!url || (operation === "find" ? url.origin !== target.origin || url.pathname !== target.pathname : url.href !== target.href)) continue;
+    if (!url || url.origin !== target.origin || url.pathname !== target.pathname) continue;
     candidates.push(state.describe(tab, url));
   }
-  if (operation === "find") return { status: "ok", tabs: candidates };
-  if (candidates.length > 1) return { status: "tab_ambiguous", tabs: candidates };
-  if (candidates.length === 1) return { status: "ok", tab: candidates[0], created: false };
-
-  return openBackground(state, target, expires);
+  return { status: "ok", tabs: candidates };
 }
 
 function focusedWindow(windows) {
@@ -505,7 +522,28 @@ function windowSelection(window) {
   return { active: active[0].id, highlighted: window.tabs.filter(tab => tab.highlighted).map(tab => tab.id) };
 }
 
-async function openBackground(state, target, expires) {
+async function windowSnapshot(state, expires) {
+  const sequence = state.beginWindowSnapshot();
+  let changed = false;
+  const stop = state.observe(() => { changed = true; });
+  try {
+    const windows = await chrome.windows.getAll({ populate: true });
+    const focused = focusedWindow(windows);
+    const eligible = windows.filter(normalWindow);
+    const last = await chrome.windows.getLastFocused({ windowTypes: ["normal"] }).catch(() => null);
+    if (!state.active()) return { status: "disconnected" };
+    if (Date.now() >= expires) return { status: "timeout" };
+    if (changed || focused === undefined || new Set(eligible.map(window => window.id)).size !== eligible.length) return { status: "window_snapshot_unavailable" };
+    const entries = state.saveWindowSnapshot(sequence, eligible, windows.length === 0);
+    if (!entries) return { status: "window_snapshot_unavailable" };
+    const result = eligible.map((window, index) => ({ ref: entries[index].ref, focused: window.focused, ready: !!windowSelection(window) }));
+    const lastIndex = normalWindow(last) ? eligible.findIndex(window => window.id === last.id) : -1;
+    return { status: "ok", windows: result, ...(lastIndex < 0 ? {} : { last_focused_ref: entries[lastIndex].ref }), can_create_window: windows.length === 0 };
+  } catch (_) { return { status: "window_snapshot_unavailable" }; }
+  finally { stop(); }
+}
+
+async function openBackground(state, target, ref, expires) {
   const snapshot = () => chrome.windows.getAll({ populate: true });
   const uncertain = { status: "open_unconfirmed" };
   const unavailable = { status: "window_snapshot_unavailable" };
@@ -514,17 +552,15 @@ async function openBackground(state, target, expires) {
   let initialLoad, keepLoad = false;
   const stop = state.observe((...event) => { if (events.length < 32) events.push(event); });
   try {
+    const selectedId = state.consumeWindowSnapshot(ref);
+    if (selectedId === undefined) return unavailable;
     const before = await snapshot();
     const focused = focusedWindow(before);
-    const eligible = before.filter(normalWindow);
-    if (!eligible.length && before.length) return { status: "no_regular_window" };
-    const lastFocused = eligible.length > 1 ? await chrome.windows.getLastFocused({ windowTypes: ["normal"] }).catch(() => null) : null;
-    const window = eligible.find(item => item.id === focused) ?? eligible.find(item => item.id === lastFocused?.id) ??
-      (eligible.length === 1 ? eligible[0] : null);
+    const window = selectedId === null ? null : before.find(item => item.id === selectedId && normalWindow(item));
     const selected = window && windowSelection(window);
     if (!state.active()) return { status: "disconnected" };
     if (Date.now() >= expires) return { status: "timeout" };
-    if (events.length || focused === undefined || (eligible.length && !selected)) return unavailable;
+    if (events.length || focused === undefined || (selectedId === null ? before.length !== 0 : !window || !selected)) return unavailable;
 
     dispatched = true;
     initialLoad = observeRedirect(target.href);
@@ -552,7 +588,8 @@ async function openBackground(state, target, expires) {
     // The first tab of a new window must be selected even when the window is unfocused.
     // Only that initial selection is expected; do not grant ownership of an active tab.
     const unexpectedEvent = events.length === 32 || events.some(([kind, id, tabId]) =>
-      kind === "focus" || (kind === "selection" ? (window || id !== windowId || tabId !== tab.id) : tabId === tab.id));
+      kind === "focus" || kind === "window_removed" || (kind === "window_created" ? window || id !== windowId :
+        kind === "selection" ? window || id !== windowId || tabId !== tab.id : tabId === tab.id));
     if (unexpectedEvent || !state.active() || Date.now() >= expires || focusedWindow(after) !== focused ||
         !regular(current) || current.windowId !== windowId || current.active !== expectedActive ||
         actualSelection.active !== (selected?.active ?? tab.id)) return uncertain;
@@ -612,6 +649,7 @@ function validPayload(operation, data) {
   const validToken = value => typeof value === "string" && token.test(value);
   if (operation === "status") return only();
   if (operation === "list") return only();
+  if (operation === "window_snapshot") return only();
   if (operation === "uninstall") return only();
   if (operation === "capture") return only("ref", "expected_url", "selector") && validToken(data.ref) &&
     httpURL(data.expected_url)?.href.length <= 4096 && (!("selector" in data) || selector(data.selector));
@@ -625,7 +663,9 @@ function validPayload(operation, data) {
     (!("raw" in data) || typeof data.raw === "boolean");
   if (operation === "tab") return only("ref", "expected_url", "kind", "url") && validToken(data.ref) && !!httpURL(data.expected_url) &&
     ["navigate", "activate", "close"].includes(data.kind) && (data.kind === "navigate" ? !!httpURL(data.url) : !("url" in data));
-  if (operation === "find" || operation === "open" || operation === "front_open") return only("url") && !!httpURL(data.url);
+  if (operation === "find" || operation === "front_open") return only("url") && !!httpURL(data.url);
+  if (operation === "open") return only("url", "window_ref") && !!httpURL(data.url) &&
+    Object.hasOwn(data, "window_ref") && (data.window_ref === null || (typeof data.window_ref === "string" && data.window_ref.length > 0 && data.window_ref.length <= 128));
   if (operation === "close") return only("ref", "ownership") && validToken(data.ref) && validToken(data.ownership);
   return operation === "read" && only("ref", "expected_url", "selector", "wait_for_selector", "include_links", "follow_redirects") &&
     validToken(data.ref) && !!httpURL(data.expected_url) &&
@@ -666,12 +706,14 @@ async function operation(state, { operation, payload, expires }) {
   }
   if (operation === "status") return { status: "ok" };
   if (operation === "list") return listTabs(state, expires);
+  if (operation === "window_snapshot") return windowSnapshot(state, expires);
   if (operation === "page") return guardedPage(state, payload, expires);
   if (operation === "tab") return tabOperation(state, payload, expires);
   if (operation === "front_open") return frontOpen(state, payload, expires);
   if (operation === "read") return guardedRead(state, payload, expires);
   if (operation === "close") return closeOwned(state, payload, expires);
-  return findOrOpen(state, operation, payload, expires);
+  if (operation === "open") return openBackground(state, httpURL(payload.url), payload.window_ref, expires);
+  return findTabs(state, payload, expires);
 }
 
 function withinBudget(response, operation, kind) {
@@ -714,6 +756,7 @@ chrome.tabs.onUpdated.addListener((tabId, change) => {
   if ("url" in change || "pendingUrl" in change || change.status === "loading" || change.discarded === true) observeEvent("capture_identity", undefined, tabId);
 });
 chrome.windows.onFocusChanged.addListener(windowId => changedTab("focus", windowId));
+chrome.windows.onCreated?.addListener(window => observeEvent("window_created", window.id));
 chrome.windows.onRemoved?.addListener(windowId => observeEvent("window_removed", windowId));
 for (const name of ["onBeforeNavigate", "onCommitted", "onHistoryStateUpdated", "onReferenceFragmentUpdated"]) {
   chrome.webNavigation?.[name]?.addListener(({tabId, frameId}) => { if (frameId === 0) navigateTab(tabId); });

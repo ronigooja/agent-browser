@@ -19,6 +19,7 @@ BLOCKERS = {
     "extension_ambiguous": "More than one browser extension context is connected. Ask the user to identify the intended context; do not read or open a page.",
     "permission_required": "Ask the user to enable website access for all sites once in the browser's extension settings, then check the connection. Do not request a per-site grant.",
     "no_regular_window": "No eligible regular window was available for a background tab. Open a regular window in the connected browser profile, then retry the original URL. No foreground fallback was attempted.",
+    "no_unique_focused_window": "The browser could not identify a unique regular window for a background tab. Focus the intended regular window and retry the original URL. No foreground fallback was attempted.",
     "window_snapshot_unavailable": "The browser could not verify the window and tab state needed for this request. Check the intended regular window and retry the original URL. No foreground fallback was attempted.",
     "profile_required": "Open the Agent Browser toolbar popup on a regular website in the intended Safari profile and choose Connect this profile.",
     "binding_unavailable": "Open the signed AgentBrowserSafari app to check the connection. No browser operation was sent.",
@@ -63,13 +64,48 @@ def blocker(browser, reply):
     return result(status, browser, BLOCKERS[status], **fields)
 
 
-def mismatch(browser, reason, observed=None, status="target_changed"):
+def mismatch(browser, reason, observed=None):
     fields = {"mismatch_reason": reason}
     if safe_url := sanitized_url(observed):
         fields["observed_url"] = safe_url
     if reason in QUERY_RETRY:
         fields["retry_url_policy"] = "allow_added_query"
-    return result(status, browser, "The target tab or document URL did not match. No page content was returned.", **fields)
+    return result("target_changed", browser, "The target tab or document URL did not match. No page content was returned.", **fields)
+
+
+def select_window(browser, snapshot):
+    """Return an opaque window ref (None for authorized Chrome creation) or a blocker."""
+    unavailable = "window_snapshot_unavailable"
+    if snapshot["status"] != "ok":
+        return None, unavailable if snapshot["status"] == "browser_error" else snapshot["status"]
+    windows = snapshot.get("windows")
+    can_create = snapshot.get("can_create_window")
+    if not isinstance(windows, list) or type(can_create) is not bool:
+        return None, unavailable
+    ready_by_ref = {}
+    focused = []
+    for window in windows:
+        ref = window.get("ref") if isinstance(window, dict) else None
+        if (not isinstance(ref, str) or not 0 < len(ref) <= 128 or ref in ready_by_ref
+                or type(window.get("focused")) is not bool or type(window.get("ready")) is not bool):
+            return None, unavailable
+        ready_by_ref[ref] = window["ready"]
+        if window["focused"]:
+            focused.append(ref)
+    last_focused = snapshot.get("last_focused_ref")
+    if "last_focused_ref" in snapshot and (not isinstance(last_focused, str) or last_focused not in ready_by_ref):
+        return None, unavailable
+    if not ready_by_ref:
+        return None, None if browser == "chrome" and can_create else "no_regular_window"
+    if len(focused) == 1:
+        ref = focused[0]
+    elif browser == "chrome" and last_focused is not None:
+        ref = last_focused
+    elif len(ready_by_ref) == 1:
+        ref = next(iter(ready_by_ref))
+    else:
+        return None, "no_unique_focused_window"
+    return (ref, None) if ready_by_ref[ref] else (None, unavailable)
 
 
 class Capabilities:
@@ -169,6 +205,16 @@ class BrowserService:
         if len({tab.ref for tab in tabs}) != len(tabs):
             raise ValueError("Non-unique tab refs")
         return tabs, None
+
+    def open_background(self, browser, url):
+        snapshot = self.request(browser, "window_snapshot")
+        window_ref, failure = select_window(browser, snapshot)
+        if failure:
+            return dict(snapshot, status=failure)
+        reply = self.request(browser, "open", {"url": url, "window_ref": window_ref})
+        if reply["status"] == "ok" and reply.get("created") is not True:
+            return {"status": "browser_error"}
+        return reply
 
     def cleanup(self, args, scope):
         if not isinstance(args, dict) or set(args) != {"cleanup_token"} or not token_valid(args["cleanup_token"]):
@@ -297,35 +343,27 @@ class BrowserService:
                     return self.choose(browser, alternate, url, policy, scope, False)
                 if mode != "public_background":
                     return result("open_tab_required", browser, "Ask the user to open the exact URL in the intended browser/profile, then try again.")
-                opened = self.request(browser, "open", {"url": url})
-                if opened["status"] == "tab_ambiguous":
-                    entries = opened.get("tabs")
-                    if isinstance(entries, list) and 1 < len(entries) <= TAB_LIMIT:
-                        return self.choose(browser, [Tab.from_reply(entry) for entry in entries], url, policy, scope, False)
-                    return result("tab_ambiguous", browser, "More than one tab matches. No tab was selected or opened.")
+                opened = self.open_background(browser, url)
                 if opened["status"] != "ok":
                     return blocker(browser, opened)
                 tab = Tab.from_reply(opened.get("tab"))
                 if tab.private:
                     return mismatch(browser, "unexpected_private_tab")
-                created = opened.get("created")
-                if type(created) is not bool:
-                    raise ValueError("Invalid open response")
-                if created and any(existing.ref == tab.ref for existing in tabs):
+                if any(existing.ref == tab.ref for existing in tabs):
                     return mismatch(browser, "created_tab_already_present")
-                redirect_tracking = created and opened.get("redirect_tracking") is True
-                fields["tab_disposition"] = "created" if created else "reused"
-                if created:
-                    marker = opened.get("ownership")
-                    if isinstance(marker, str) and 0 < len(marker) <= 4096:
-                        token = self.owned.issue(scope, Owned(browser, url, tab.ref, marker, redirect_tracking))
-                        if token:
-                            fields["cleanup_token"] = token
-                    if "cleanup_token" not in fields:
-                        fields["cleanup_note"] = "The created tab cannot be safely identified for automated cleanup; leave it open."
+                created = True
+                redirect_tracking = opened.get("redirect_tracking") is True
+                fields["tab_disposition"] = "created"
+                marker = opened.get("ownership")
+                if isinstance(marker, str) and 0 < len(marker) <= 4096:
+                    token = self.owned.issue(scope, Owned(browser, url, tab.ref, marker, redirect_tracking))
+                    if token:
+                        fields["cleanup_token"] = token
+                if "cleanup_token" not in fields:
+                    fields["cleanup_note"] = "The created tab cannot be safely identified for automated cleanup; leave it open."
                 reason = url_mismatch(tab.url, expected, policy)
                 if reason and not redirect_tracking:
-                    return mismatch(browser, reason, tab.url, "target_changed" if created else "reused_tab_mismatch")
+                    return mismatch(browser, reason, tab.url)
         return self.read_tab(args, browser, url, expected, policy, tab, created, candidate is not None, redirect_tracking)
 
     def read_tab(self, args, browser, url, expected, policy, tab, created, confirmed, redirect_tracking=False):

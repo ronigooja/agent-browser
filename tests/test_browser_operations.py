@@ -62,13 +62,17 @@ class BrowserOperationTest(unittest.TestCase):
         self.assertEqual(self.tabs("confirm", candidate_token=candidate, approved=True)["status"], "target_changed")
 
     def test_open_owns_only_created_background_tabs(self):
-        self.backend.replies["open"] = {"status": "ok", "tab": TAB, "created": False, "ownership": "fake"}
         reused = self.tabs("open_background", url=URL)
         self.assertIn("candidate_token", reused)
         self.assertNotIn("cleanup_token", reused)
         self.assertNotIn("tab_ref", reused)
-        self.backend.replies["open"]["created"] = True
+        self.assertEqual([action for action, _ in self.backend.calls], ["status", "find"])
+        self.backend.replies["find"]["tabs"] = []
+        self.backend.replies["window_snapshot"] = {"status": "ok", "can_create_window": False,
+                                                    "windows": [{"ref": "window", "focused": True, "ready": True}]}
+        self.backend.replies["open"] = {"status": "ok", "tab": TAB, "created": True, "ownership": "fake"}
         created = self.tabs("open_background", url=URL)
+        self.assertEqual(self.backend.calls[-1], ("open", {"url": URL, "window_ref": "window"}))
         self.assertIn("tab_ref", created)
         self.assertIn("cleanup_token", created)
         self.backend.replies["close"] = {"status": "closed"}
@@ -84,6 +88,19 @@ class BrowserOperationTest(unittest.TestCase):
         self.assertEqual(self.page("click", ref, element_ref="element")["status"], "action_unconfirmed")
         self.assertEqual(len(self.backend.calls), before + 1)
         self.assertEqual(self.backend.calls[-1][1]["elementRef"], "element")
+
+    def test_background_js_only_dispatches_explicitly_approved_safari_source(self):
+        args = {"browser": "safari", "source": "return (await browser.windows.getAll()).length;", "approved": False}
+        self.assertEqual(self.ops.run_background_js(args)["status"], "approval_required")
+        self.assertEqual(self.ops.run_background_js(dict(args, browser="chrome", approved=True))["status"], "javascript_unavailable")
+        self.assertEqual((self.backend.calls, self.other.calls), ([], []))
+        self.other.replies["run_background_js"] = {"status": "ok", "value": 1}
+        args["approved"] = True
+        self.assertEqual(self.ops.run_background_js(args), {"status": "ok", "browser": "safari", "value": 1})
+        self.assertEqual(self.other.calls, [("run_background_js", {"source": args["source"]})])
+        self.other.replies["run_background_js"] = {"status": "timeout"}
+        self.assertEqual(self.ops.run_background_js(args)["status"], "action_unconfirmed")
+        self.assertEqual(len(self.other.calls), 2)
 
     def test_navigation_rotates_reference_and_checks_destination(self):
         ref = self.target()

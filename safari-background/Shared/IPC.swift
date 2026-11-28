@@ -5,10 +5,10 @@ import Foundation
 struct IPCError: Error { let status: String; init(_ status: String) { self.status = status } }
 
 enum IPC {
-    static let version: Int64 = 4
+    static let version: Int64 = 5
     static let limit = 65_536
     static let stateLimit = 262_144
-    static let operations: Set<String> = ["status", "find", "open", "read", "close", "list", "page", "tab", "front_open", "front_open_restore", "capture", "capture_chunk", "qualify_window", "qualify_window_diagnose"]
+    static let operations: Set<String> = ["status", "find", "window_snapshot", "open", "read", "close", "list", "page", "tab", "front_open", "front_open_restore", "capture", "capture_chunk", "qualify_window", "qualify_window_diagnose", "run_background_js"]
     static let qualificationLifetime: Int64 = 120_000
     // Internal mailbox discriminator, never accepted as a Safari-supplied profile ID.
     static let defaultProfile = UUID(uuid: (0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1))

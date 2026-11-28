@@ -10,10 +10,10 @@ import time
 
 
 LIMIT = 65536
-VERSION = 4
+VERSION = 5
 MAX_TIMEOUT = 300
-OPERATIONS = {"status", "find", "open", "read", "close", "list", "page", "tab", "front_open", "capture", "capture_chunk",
-              "qualify_window", "qualify_window_diagnose", "front_open_restore"}
+OPERATIONS = {"status", "find", "window_snapshot", "open", "read", "close", "list", "page", "tab", "front_open", "capture", "capture_chunk",
+              "qualify_window", "qualify_window_diagnose", "front_open_restore", "run_background_js"}
 PAGE_MUTATIONS = ("click", "scroll", "fill", "select", "press", "submit")
 QUALIFICATION_BLOCK_REASONS = frozenset((
     "arm_missing_or_invalid", "safari_not_running", "foreground_unverified", "screen_capture_unavailable",
@@ -71,7 +71,7 @@ def request(operation, payload, timeout, *, trace_front_window=False):
     expires = math.ceil((time.time() + timeout) * 1000)
     uncertain = ("safari_window_unconfirmed" if front_window else "unconfirmed" if qualification else
                  "open_unconfirmed" if operation == "open" else "cleanup_unconfirmed" if operation == "close"
-                 else "action_unconfirmed" if operation in ("tab", "front_open") or (
+                  else "action_unconfirmed" if operation in ("tab", "front_open", "run_background_js") or (
                      operation == "page" and payload.get("kind") in PAGE_MUTATIONS) else None)
     try:
         frame.update(v=VERSION, id=message_id, operation=operation, payload=payload, expires=expires)
@@ -91,8 +91,9 @@ def request(operation, payload, timeout, *, trace_front_window=False):
             reply.get("id") != message_id or not isinstance(reply.get("status"), str)
         ):
             raise ValueError
-        if (reply["v"], reply["status"]) in ((1, "invalid_request"), (2, "protocol_mismatch"), (3, "protocol_mismatch")):
-            # Known old hosts reject the request before publishing a lease.
+        if ((reply["status"] == "protocol_mismatch" and reply["v"] > 0)
+                or (reply["v"], reply["status"]) == (1, "invalid_request")):
+            # A mismatched host rejects the request before publishing a lease.
             return {"status": "disconnected", "update_required": True}
         if reply["v"] != VERSION:
             raise ValueError

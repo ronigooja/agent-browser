@@ -48,11 +48,12 @@ async function harness({windows = [], grant = true, privateAccess = false, ignor
     storage: {local: {get: async () => ({enabledProfile: initiallySelected ? profile : undefined}), set: async () => {}, remove: async () => {}}},
     tabs: {onRemoved, onActivated, onUpdated, onReplaced, onDetached, onAttached,
       get: async id => window()?.tabs.find(tab => tab.id === id),
-      create: async ({url: target, active}) => {
+      create: async ({url: target, active, windowId}) => {
         creates++;
-        const tab = {...existing, id: 2, active, url: createdRedirect ?? target};
+        const chosen = windows.find(row => row.id === windowId);
+        const tab = {...existing, id: 2, windowId, active, url: createdRedirect ?? target};
         // Safari returns value snapshots; a later create cannot mutate the prior one.
-        windows = [{...window(), tabs: [...window().tabs.map(row => active ? {...row, active: false} : row), tab]}];
+        windows = windows.map(row => row.id === windowId ? {...chosen, tabs: [...chosen.tabs.map(item => active ? {...item, active: false} : item), tab]} : row);
         if (active) onActivated.fire({tabId: tab.id});
         if (createdRedirect) {
           const event = {frameId: 0, tabId: tab.id, requestId: "initial", url: target};
@@ -95,7 +96,7 @@ async function harness({windows = [], grant = true, privateAccess = false, ignor
         browser.runtime.onMessage.fire("focus_window_loaded", sender, () => {});
       }
       return rows;
-    }, get: async () => window(), getCurrent: async () => window(), onFocusChanged, onCreated,
+    }, get: async id => windows.find(row => row.id === id), getCurrent: async () => window(), onFocusChanged, onCreated,
       create: async properties => {
         windowCreates.push(properties);
         if (qualificationThrows) throw Error("reply lost");
@@ -144,7 +145,7 @@ async function harness({windows = [], grant = true, privateAccess = false, ignor
     poll: () => vm.runInContext("poll(enabledProfile)", context),
     closeWindows: () => { windows = []; },
     fireFocus: id => onFocusChanged.fire(id),
-    bound: (result, operation) => vm.runInContext("bound", context)({v: 4, id: "a".repeat(32), ...result}, operation),
+    bound: (result, operation) => vm.runInContext("bound", context)({v: 5, id: "a".repeat(32), ...result}, operation),
     nextPollDelay: () => { vm.runInContext("timer = undefined; schedule()", context); return delays.at(-1); },
     advance: ms => { now += ms; },
     changeProfile: () => vm.runInContext("configure(crypto.randomUUID())", context),
@@ -252,8 +253,8 @@ test("Personal stays connected after its last window closes without automaticall
   assert.equal((await browser.popup("enable")).status, "connecting");
   await browser.poll();
   browser.closeWindows();
-  for (const [operation, payload, status] of [["status", {}, "ok"], ["open", {url}, "no_regular_window"]]) {
-    request = {v: 4, id: "e".repeat(32), operation, payload, expires: Date.now() + 10000};
+  for (const [operation, payload, status] of [["status", {}, "ok"], ["window_snapshot", {}, "ok"]]) {
+    request = {v: 5, id: "e".repeat(32), operation, payload, expires: Date.now() + 10000};
     answer = undefined;
     await browser.poll();
     assert.equal(answer?.status, status);
@@ -281,13 +282,13 @@ async function qualificationHarness(options) {
     instance = browser.instance, expires = Date.now() + 200000, grantExtras, requestExtras} = {}) => {
     result = undefined;
     next = {status: "claimed", profile, instance, arm: token, ...grantExtras,
-      request: {v: 4, id: "c".repeat(32), operation: "qualify_window", payload, expires, ...requestExtras}};
+      request: {v: 5, id: "c".repeat(32), operation: "qualify_window", payload, expires, ...requestExtras}};
     await browser.poll();
     return result && JSON.parse(JSON.stringify(result));
   }};
 }
 
-const qualificationReply = (status, reason) => ({v: 4, id: "c".repeat(32), status, ...(reason ? {reason} : {})});
+const qualificationReply = (status, reason) => ({v: 5, id: "c".repeat(32), status, ...(reason ? {reason} : {})});
 const qualificationBlock = reason => qualificationReply("qualification_blocked", reason);
 
 async function frontWindowHarness(options = {}) {
@@ -296,7 +297,7 @@ async function frontWindowHarness(options = {}) {
   const browser = await harness({...options, nativeMessage: async message => {
     if (message.phase === "pull") { const grant = next; next = undefined; return grant; }
     if (message.phase === "check_front_window") {
-      assert.deepEqual(JSON.parse(JSON.stringify(message)), {v: 4, phase: "check_front_window", instance: browser.instance,
+      assert.deepEqual(JSON.parse(JSON.stringify(message)), {v: 5, phase: "check_front_window", instance: browser.instance,
         selectedProfile: browser.profile, id});
       authorizations++;
       return options.authorize ? options.authorize(browser) : {status: "front_window_authorized", expires: Date.now() + 250};
@@ -307,11 +308,11 @@ async function frontWindowHarness(options = {}) {
     instance = browser.instance, expires = Date.now() + 4000, extras, requestExtras} = {}) => {
     result = undefined;
     next = {status: "claimed", profile, instance, ...extras,
-      request: {v: 4, id, operation: "front_open_restore", payload, expires, ...requestExtras}};
+      request: {v: 5, id, operation: "front_open_restore", payload, expires, ...requestExtras}};
     await browser.poll();
     if (!result) return undefined;
     assert.equal(result.id, id);
-    assert.equal(result.v, 4);
+    assert.equal(result.v, 5);
     const {v, id: _id, ...reply} = result;
     return reply;
   }};
@@ -319,7 +320,7 @@ async function frontWindowHarness(options = {}) {
 
 test("front window requires the explicit authenticated operation and creates only the packaged page", async () => {
   const browser = await frontWindowHarness();
-  assert.equal((await browser.call("open", {url})).status, "no_regular_window");
+  assert.equal((await browser.call("open", {url})).status, "invalid_request");
   assert.equal((await browser.call("front_open", {url})).status, "no_regular_window");
   assert.equal((await browser.call("front_open_restore", {})).status, "safari_window_blocked");
   assert.deepEqual(await browser.request({payload: {url}}), {status: "invalid_request"});
@@ -528,7 +529,7 @@ test("qualification never retries or exposes a reference when create, focus or p
 
 test("blocks absent broad grant, not Private Browsing permission", async () => {
   const missing = await harness({grant: false});
-  assert.equal((await missing.call("open", {url})).status, "site_access_required");
+  assert.equal((await missing.call("window_snapshot", {})).status, "site_access_required");
   assert.equal(missing.counters().creates, 0);
   const privateBrowser = await harness({privateAccess: true});
   assert.equal((await privateBrowser.call("status", {})).status, "ok");
@@ -551,10 +552,24 @@ test("a matching guarded document can be read", async () => {
   assert.equal(browser.counters().scripts, 3);
 });
 
+test("explicit JavaScript runs asynchronously in the extension background", async () => {
+  const harnessBrowser = await harness({windows: windowWithTab()});
+  const script = source => harnessBrowser.call("run_background_js", {source});
+  const answer = await script("return {count: (await browser.windows.getAll()).length};");
+  assert.equal(answer.status, "ok");
+  assert.equal(answer.value.count, 1);
+  assert.equal((await script("return (;")).status, "javascript_syntax_error");
+  assert.equal((await script("return 'a'.repeat(25000);")).status, "response_too_large");
+  assert.equal((await script("throw Error('diagnostic');")).status, "javascript_failed");
+  const unpermitted = await harness({windows: windowWithTab(), grant: false});
+  assert.equal((await unpermitted.call("run_background_js", {source: "return 1;"})).status, "site_access_required");
+});
+
 test("reads a verified initial 302 in the tab Safari just created", async () => {
   const source = "http://source.test/old", final = "https://destination.test/new";
   const browser = await harness({windows: windowWithTab(), createdRedirect: final});
-  const opened = await browser.call("open", {url: source});
+  const snapshot = await browser.call("window_snapshot", {});
+  const opened = await browser.call("open", {url: source, window_ref: snapshot.windows[0].ref});
   assert.equal(opened.redirect_tracking, true);
   const observed = await browser.call("read", {ref: opened.tab.ref, expected_url: source, follow_redirects: true});
   assert.equal(observed.status, "ok");
@@ -564,18 +579,60 @@ test("reads a verified initial 302 in the tab Safari just created", async () => 
 
 test("does not create a window and only closes a newly owned inactive tab once", async () => {
   const empty = await harness();
-  assert.equal((await empty.call("open", {url})).status, "no_regular_window");
+  assert.equal((await empty.call("window_snapshot", {})).windows.length, 0);
   assert.equal(empty.counters().creates, 0);
   const browser = await harness({windows: windowWithTab()});
-  const reused = await browser.call("open", {url});
-  assert.equal(reused.created, false);
-  assert.equal((await browser.call("close", {ref: reused.tab.ref, ownership: randomUUID()})).status, "cleanup_unconfirmed");
-  const opened = await browser.call("open", {url: "https://example.org/"});
+  const snapshot = await browser.call("window_snapshot", {});
+  const opened = await browser.call("open", {url, window_ref: snapshot.windows[0].ref});
   assert.equal(opened.created, true);
   const payload = {ref: opened.tab.ref, ownership: opened.ownership};
   assert.equal((await browser.call("close", payload)).status, "closed");
   assert.equal((await browser.call("close", payload)).status, "cleanup_tab_not_found");
   assert.equal(browser.counters().closes, 1);
+});
+
+test("window snapshot exposes only sanitized regular windows and open uses the selected ref once", async () => {
+  const windows = windowWithTab();
+  windows.push({id: 8, type: "normal", incognito: false, focused: false,
+    tabs: [{...existing, id: 3, windowId: 8}]});
+  windows.push({id: 9, type: "normal", incognito: true, focused: false, tabs: []});
+  const browser = await harness({windows, privateAccess: true});
+  const snapshot = await browser.call("window_snapshot", {});
+  assert.equal(snapshot.status, "ok");
+  assert.equal(snapshot.can_create_window, false);
+  assert.equal(snapshot.windows.length, 2);
+  assert.deepEqual(Object.keys(snapshot.windows[0]).sort(), ["focused", "ready", "ref"]);
+  assert.equal(snapshot.windows[1].ready, true);
+  assert.ok(snapshot.windows.every(row => row.ref.length <= 128 && row.ref.length > 0));
+  const ref = snapshot.windows[1].ref;
+  const result = await browser.call("open", {url, window_ref: ref});
+  assert.equal(result.status, "ok");
+  assert.equal(result.created, true);
+  assert.equal((await browser.call("open", {url, window_ref: ref})).status, "window_snapshot_unavailable");
+  assert.equal(browser.counters().creates, 1);
+});
+
+test("window refs reject invalid, expired, superseded, focus-changed and unready snapshots", async () => {
+  const browser = await harness({windows: windowWithTab()});
+  assert.equal((await browser.call("open", {url, window_ref: null})).status, "invalid_request");
+  assert.equal((await browser.call("open", {url, window_ref: `${randomUUID()}.${randomUUID()}`})).status, "window_snapshot_unavailable");
+  let ref = (await browser.call("window_snapshot", {})).windows[0].ref;
+  await browser.call("window_snapshot", {});
+  assert.equal((await browser.call("open", {url, window_ref: ref})).status, "window_snapshot_unavailable");
+  ref = (await browser.call("window_snapshot", {})).windows[0].ref;
+  browser.advance(10000);
+  assert.equal((await browser.call("open", {url, window_ref: ref})).status, "window_snapshot_unavailable");
+  ref = (await browser.call("window_snapshot", {})).windows[0].ref;
+  browser.fireFocus(7);
+  assert.equal((await browser.call("open", {url, window_ref: ref})).status, "window_snapshot_unavailable");
+  const rows = windowWithTab();
+  delete rows[0].tabs[0].url;
+  const unknown = await harness({windows: rows});
+  const snapshot = await unknown.call("window_snapshot", {});
+  assert.equal(snapshot.windows[0].ready, false);
+  assert.equal((await unknown.call("open", {url, window_ref: snapshot.windows[0].ref})).status, "window_snapshot_unavailable");
+  assert.equal(browser.counters().creates, 0);
+  assert.equal(unknown.counters().creates, 0);
 });
 
 // Synthetic JS routing checks: native leases and live Safari profile isolation are separate gates.
@@ -586,7 +643,7 @@ test("rejects grants routed to another profile or instance", async () => {
     messages.push(message);
     return supplied;
   }});
-  const request = {v: 4, id: "a".repeat(32), operation: "find", payload: {url}, expires: Date.now() + 10000};
+  const request = {v: 5, id: "a".repeat(32), operation: "find", payload: {url}, expires: Date.now() + 10000};
   for (const [profile, instance] of [[randomUUID(), browser.instance], [browser.profile, randomUUID()]]) {
     supplied = {status: "claimed", profile, instance, request};
     await browser.poll();
@@ -625,7 +682,7 @@ test("private target discovery is opt-in; background open never reuses or create
   windows[0].incognito = windows[0].tabs[0].incognito = true;
   const browser = await harness({windows, checkPrivate: async () => access});
   assert.deepEqual(Array.from((await browser.call("find", {url})).tabs), []);
-  assert.equal((await browser.call("open", {url})).status, "no_regular_window");
+  assert.equal((await browser.call("open", {url})).status, "invalid_request");
   assert.equal((await browser.call("front_open", {url})).status, "no_regular_window");
   const [tab] = (await browser.call("find", {url, include_private: true})).tabs;
   assert.equal(tab.private, true);
@@ -838,7 +895,7 @@ test("disable during a claimed operation suppresses the result data", async () =
   browser = await harness({getAll: async () => { entered(); return blocked; }, nativeMessage: async message => {
     messages.push(message);
     if (message.phase === "pull") return {status: "claimed", profile: browser.profile, instance: browser.instance,
-      request: {v: 4, id: "b".repeat(32), operation: "find", payload: {url}, expires: Date.now() + 10000}};
+      request: {v: 5, id: "b".repeat(32), operation: "find", payload: {url}, expires: Date.now() + 10000}};
   }});
   const pending = browser.poll();
   await started;

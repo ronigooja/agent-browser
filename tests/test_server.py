@@ -19,6 +19,14 @@ def tab(ref="browser-instance:tab", url=URL, title="Example"):
     return {"ref": ref, "url": url, "title": title}
 
 
+def window(ref="regular-window", *, focused=False, ready=True):
+    return {"ref": ref, "focused": focused, "ready": ready}
+
+
+def snapshot(*windows, can_create_window=False, **fields):
+    return {"status": "ok", "windows": list(windows), "can_create_window": can_create_window, **fields}
+
+
 class Fake:
     def __init__(self):
         self.calls = []
@@ -27,6 +35,7 @@ class Fake:
         self.wake_state = "disconnected"
         self.tabs = [tab()]
         self.pages = []
+        self.window_snapshot = snapshot(window())
         self.opened = None
         self.closed = "closed"
         self.profile_map = {"Default": "Work"}
@@ -40,6 +49,8 @@ class Fake:
             return {"status": self.wake_state}
         if operation == "find":
             return {"status": "ok", "tabs": self.tabs}
+        if operation == "window_snapshot":
+            return self.window_snapshot
         if operation == "open":
             if self.opened["status"] == "ok":
                 self.tabs = [self.opened["tab"]]
@@ -128,18 +139,100 @@ class ServerTest(unittest.TestCase):
         self.assertEqual([call[0] for call in self.chrome.calls], ["status", "find", "read"])
         self.assertEqual(self.safari.calls, [])
 
-    def test_background_open_preserves_distinct_window_failures(self):
+    def test_public_discovery_resolves_url_policy_before_considering_a_window(self):
+        self.chrome.tabs = [tab(url=ADDED)]
+        output = self.read()
+        self.assertEqual((output["status"], output["mismatch_reason"]), ("target_changed", "query_added"))
+        self.assertEqual([call[0] for call in self.chrome.calls], ["status", "find"])
+        self.chrome.calls.clear()
+        self.assertEqual(self.read(url_policy="allow_added_query")["final_url"], ADDED)
+        self.assertEqual([call[0] for call in self.chrome.calls], ["status", "find", "read"])
+        self.chrome.calls.clear()
+        self.chrome.tabs.append(tab("another", url=ADDED))
+        self.assertEqual(self.read(url_policy="allow_added_query")["status"], "tab_ambiguous")
+        self.assertEqual([call[0] for call in self.chrome.calls], ["status", "find"])
+
+    def test_background_selects_window_in_python(self):
+        cases = (
+            ("safari", snapshot(window("x" * 128)), "x" * 128),
+            ("chrome", snapshot(window("sole")), "sole"),
+            ("safari", snapshot(window("other"), window("focused", focused=True), last_focused_ref="other"), "focused"),
+            ("chrome", snapshot(window("other"), window("focused", focused=True), last_focused_ref="other"), "focused"),
+            ("chrome", snapshot(window("other"), window("last"), last_focused_ref="last"), "last"),
+            ("chrome", snapshot(window("other", focused=True), window("last", focused=True), last_focused_ref="last"), "last"),
+            ("chrome", snapshot(can_create_window=True), None),
+        )
+        for browser, windows, expected in cases:
+            with self.subTest(browser=browser, windows=windows):
+                backend = getattr(self, browser)
+                backend.calls.clear()
+                backend.created()
+                backend.window_snapshot = windows
+                output = self.read(browser)
+                self.assertEqual((output["status"], output["tab_disposition"]), ("ok", "created"))
+                self.assertEqual([(op, data) for op, data, _ in backend.calls], [
+                    ("status", {}), ("find", {"url": URL}), ("window_snapshot", {}),
+                    ("open", {"url": URL, "window_ref": expected}),
+                    ("read", {"ref": tab()["ref"], "expected_url": URL}),
+                ])
+
+    def test_background_refuses_when_no_eligible_window_is_selected(self):
+        cases = (
+            ("safari", snapshot(can_create_window=True), "no_regular_window"),
+            ("chrome", snapshot(), "no_regular_window"),
+            ("safari", snapshot(window("a"), window("b"), last_focused_ref="a"), "no_unique_focused_window"),
+            ("chrome", snapshot(window("a"), window("b"), can_create_window=True), "no_unique_focused_window"),
+            ("safari", snapshot(window("a", focused=True), window("b", focused=True)), "no_unique_focused_window"),
+            ("safari", snapshot(window(ready=False)), "window_snapshot_unavailable"),
+            ("chrome", snapshot(window("a", focused=True, ready=False), window("b"), last_focused_ref="b"),
+             "window_snapshot_unavailable"),
+            ("chrome", snapshot(window("a", ready=False), window("b"), last_focused_ref="a"), "window_snapshot_unavailable"),
+        )
+        for browser, windows, status in cases:
+            with self.subTest(browser=browser, windows=windows):
+                backend = getattr(self, browser)
+                backend.calls.clear()
+                backend.tabs = []
+                backend.window_snapshot = windows
+                output = self.read(browser)
+                self.assertEqual(output["status"], status)
+                self.assertIn("No foreground fallback was attempted", output["message"])
+                self.assertNotIn("cleanup_token", output)
+                self.assertEqual([operation for operation, _, _ in backend.calls], ["status", "find", "window_snapshot"])
+
+    def test_background_refuses_malformed_snapshots(self):
+        self.chrome.tabs = []
+        for windows in (None, {"status": "ok"}, {"status": "ok", "can_create_window": True, "windows": {}},
+                        snapshot(can_create_window=1), snapshot(None), snapshot(window("")), snapshot(window("x" * 129)),
+                        snapshot(window(focused=1)), snapshot(window(ready=0)), snapshot(window(), window()),
+                        snapshot(window(), last_focused_ref=None), snapshot(window(), last_focused_ref="ineligible")):
+            with self.subTest(windows=windows):
+                self.chrome.calls.clear()
+                self.chrome.window_snapshot = windows
+                self.assertEqual(self.read()["status"], "window_snapshot_unavailable")
+                self.assertEqual(self.chrome.calls[-1][0], "window_snapshot")
+
+    def test_background_open_does_not_retry_stale_target(self):
         for browser, backend in (("safari", self.safari), ("chrome", self.chrome)):
-            for status in ("no_regular_window", "window_snapshot_unavailable"):
-                with self.subTest(browser=browser, status=status):
-                    backend.calls.clear()
-                    backend.tabs = []
-                    backend.opened = {"status": status}
-                    output = self.read(browser)
-                    self.assertEqual(output["status"], status)
-                    self.assertIn("No foreground fallback was attempted", output["message"])
-                    self.assertNotIn("cleanup_token", output)
-                    self.assertEqual([operation for operation, _, _ in backend.calls], ["status", "find", "open"])
+            with self.subTest(browser=browser):
+                backend.tabs = []
+                backend.opened = {"status": "window_snapshot_unavailable"}
+                output = self.read(browser)
+                self.assertEqual(output["status"], "window_snapshot_unavailable")
+                self.assertIn("No foreground fallback was attempted", output["message"])
+                self.assertNotIn("cleanup_token", output)
+                self.assertEqual([op for op, _, _ in backend.calls], ["status", "find", "window_snapshot", "open"])
+
+    def test_background_rejects_open_success_without_explicit_creation(self):
+        for created in (False, None, 1):
+            with self.subTest(created=created):
+                self.chrome.calls.clear()
+                self.chrome.created()
+                self.chrome.opened["created"] = created
+                output = self.read()
+                self.assertEqual(output["status"], "browser_error")
+                self.assertNotIn("cleanup_token", output)
+                self.assertEqual(self.chrome.calls[-1][0], "open")
 
     def test_public_chrome_recovers_without_sending_url_to_wake(self):
         self.chrome.state = "disconnected"
@@ -197,7 +290,7 @@ class ServerTest(unittest.TestCase):
         self.chrome.tabs = []
         for mode in ("existing_tab", "session_tab"):
             self.assertEqual(self.read(mode=mode)["status"], "open_tab_required")
-        self.assertNotIn("open", [call[0] for call in self.chrome.calls])
+        self.assertEqual([call[0] for call in self.chrome.calls], ["status", "find"] * 2)
 
     def test_resume_and_cleanup_scope_and_original_tab(self):
         self.chrome.created(ADDED)
@@ -521,7 +614,7 @@ class ServerTest(unittest.TestCase):
         replies = [json.loads(line) for line in out.getvalue().splitlines()]
         self.assertEqual([reply["error"]["code"] for reply in replies[:3]], [-32700, -32700, -32000])
         self.assertEqual({tool["name"] for tool in replies[-1]["result"]["tools"]},
-                         {"read_page", "cleanup_tab", "setup_extension", "browser_tabs", "browser_page", "capture_tab"})
+                         {"read_page", "cleanup_tab", "setup_extension", "browser_tabs", "browser_page", "capture_tab", "run_background_js"})
 
     def test_query_policy_preserves_key_value_multiplicity_and_fragment(self):
         expected = url_key(URL)

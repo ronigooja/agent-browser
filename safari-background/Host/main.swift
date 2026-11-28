@@ -44,7 +44,7 @@ func run(_ request: [String: Any], id: String) throws -> [String: Any] {
     }
     if frontWindow { return runFrontWindow(id: id, profile: profile, browser: browser, expires: expires, deadline: deadline, trace: traceFront) }
     let kind = payload["kind"] as? String ?? ""
-    let mutation = qualification || operation == "open" || operation == "close" || operation == "tab" || operation == "front_open" ||
+    let mutation = qualification || operation == "open" || operation == "close" || operation == "tab" || operation == "front_open" || operation == "run_background_js" ||
         (operation == "page" && IPC.pageMutations.contains(kind))
     let backgroundMutation = operation == "open" || operation == "close" || (operation == "tab" && kind == "navigate")
     let foregroundMutation = operation == "front_open" || (operation == "tab" && kind == "activate")

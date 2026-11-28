@@ -54,6 +54,38 @@ class BrowserOperations:
             return blocker(browser, reply)
         return self.fail(browser, reply["status"], write=write)
 
+    def run_background_js(self, args):
+        if not isinstance(args, dict) or set(args) != {"browser", "source", "approved"}:
+            raise ValueError("Provide browser, source and approved.")
+        browser, source, approved = args["browser"], args["source"], args["approved"]
+        if (browser not in BROWSERS or type(approved) is not bool or not isinstance(source, str)
+                or not source.strip() or "\0" in source):
+            raise ValueError("Invalid browser, JavaScript source or approval.")
+        try:
+            source.encode("utf-8")
+            if len(source.encode("utf-16-le")) > 16000:
+                raise ValueError("JavaScript source exceeds 8000 UTF-16 code units.")
+        except UnicodeEncodeError:
+            raise ValueError("JavaScript source contains invalid Unicode.") from None
+        if browser == "chrome":
+            return result("javascript_unavailable", browser, "Chrome MV3 does not allow evaluating arbitrary JavaScript in the extension background.")
+        if not approved:
+            return result("approval_required", browser, "Obtain the user's explicit approval for this script and its effects before running it.")
+        reply = self.service.request(browser, "run_background_js", {"source": source})
+        status = reply["status"]
+        if status == "ok" and "value" in reply:
+            return result(status, browser, value=reply["value"])
+        messages = {
+            "javascript_syntax_error": "The JavaScript did not compile. Nothing executed.",
+            "javascript_unavailable": "Safari did not allow compiling JavaScript in this extension background. Nothing executed.",
+            "javascript_failed": "The script threw or its result could not be serialized. The script may already have modified browser state.",
+            "javascript_result_unavailable": "The script ran but did not return a JSON-serializable value.",
+            "response_too_large": "The script ran but its result exceeded the response limit.",
+        }
+        if status in messages:
+            return result(status, browser, messages[status])
+        return self.failed_reply(browser, reply, write=True)
+
     @staticmethod
     def validate(args, common, fields, required):
         if args.keys() - set(common) - set(fields) or not set(required) <= args.keys():
@@ -143,7 +175,23 @@ class BrowserOperations:
                 state = request(browser, "wake")
             if state["status"] != "ok":
                 return blocker(browser, state)
-            reply = request(browser, "open" if action == "open_background" else "front_open", {"url": url})
+            if action == "open_background":
+                try:
+                    tabs, failure = self.service.find(browser, url)
+                except (ValueError, TypeError, KeyError):
+                    return self.fail(browser, "browser_error")
+                if failure:
+                    return failure
+                matches = [tab for tab in tabs if not tab.private and not url_mismatch(tab.url, url_key(url), "exact")]
+                if len(matches) > 1:
+                    return result("tab_ambiguous", browser, "List the tabs and ask which one is intended.")
+                if matches:
+                    target = Target(browser, matches[0])
+                    return result("ok", browser, tab_disposition="reused", **matches[0].candidate(),
+                                  **self.issue(target, scope, candidate=True))
+                reply = self.service.open_background(browser, url)
+            else:
+                reply = request(browser, "front_open", {"url": url})
             if reply["status"] == "tab_ambiguous":
                 return result("tab_ambiguous", browser, "List the tabs and ask which one is intended.")
             if reply["status"] != "ok":
@@ -158,7 +206,7 @@ class BrowserOperations:
             fields = {"tab_disposition": "created" if created else "reused", **tab.candidate()}
             marker = reply.get("ownership")
             if created and action == "open_background" and isinstance(marker, str) and 0 < len(marker) <= 4096:
-                token = self.service.owned.issue(scope, Owned(browser, url, tab.ref, marker))
+                token = self.service.owned.issue(scope, Owned(browser, url, tab.ref, marker, reply.get("redirect_tracking") is True))
                 if token:
                     fields["cleanup_token"] = token
             if url_mismatch(tab.url, url_key(url), "exact"):

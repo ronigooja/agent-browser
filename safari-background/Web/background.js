@@ -8,7 +8,7 @@ const uuid = /^[\da-f]{8}(?:-[\da-f]{4}){3}-[\da-f]{12}$/i;
 const defaultProfile = "00000000-0000-0000-0000-000000000001";
 const requestID = /^[\da-f]{32}$/;
 const limit = 65536;
-const version = 4;
+const version = 5;
 const qualificationURL = "https://example.com/#agent-browser-zero-window";
 const qualificationLifetime = 120000;
 const imageLimit = 12 * 1024 * 1024;
@@ -41,6 +41,8 @@ let qualificationArm;
 let windowCreationEpoch = 0;
 let lastCreatedWindow;
 let positiveWindowFocusEpoch = 0;
+const windowRefs = new Map();
+let windowSnapshotEpoch = 0;
 
 const native = (phase, extra = {}) => browser.runtime.sendNativeMessage(app, {v: version, phase, instance, ...extra});
 const routed = (profile, phase, extra = {}) => native(phase, profile === defaultProfile ? {
@@ -73,10 +75,13 @@ function validPayload(operation, data) {
   const ref = value => typeof value === "string" && value.length === 73 && value.split(".").every(part => uuid.test(part));
   const selector = value => typeof value === "string" && value.length > 0 && value.length <= 2000;
   const pinned = () => ref(data.ref) && !!httpURL(data.expected_url);
-  if (operation === "status" || operation === "list" || operation === "qualify_window" || operation === "front_open_restore") return only();
+  if (operation === "status" || operation === "list" || operation === "window_snapshot" || operation === "qualify_window" || operation === "front_open_restore") return only();
+  if (operation === "run_background_js") return only("source") && typeof data.source === "string" &&
+    !!data.source.trim() && data.source.length <= 8000 && !data.source.includes("\0");
   if (operation === "find") return only("url", "include_private") && !!httpURL(data.url) &&
     (!("include_private" in data) || data.include_private === true);
-  if (operation === "open" || operation === "front_open") return only("url") && !!httpURL(data.url);
+  if (operation === "open") return only("url", "window_ref") && !!httpURL(data.url) && ref(data.window_ref);
+  if (operation === "front_open") return only("url") && !!httpURL(data.url);
   if (operation === "tab") return pinned() && only("ref", "expected_url", "kind", "url") &&
     ["navigate", "activate", "close"].includes(data.kind) && (data.kind === "navigate" ? !!httpURL(data.url) : !("url" in data));
   if (operation === "capture") return pinned() && only("ref", "expected_url", "selector") &&
@@ -532,41 +537,73 @@ async function read(data, expires) {
   return {...result, final_url: expected, ...(redirected ? {redirected: true} : {})};
 }
 
-async function findOpen(operation, {url, include_private}, expires) {
+async function find({url, include_private}, expires) {
   const selection = selectionEpoch;
   const target = httpURL(url);
-  const windows = await inventory(operation === "find" && include_private === true);
+  const windows = await inventory(include_private === true);
   if (!windows) return {status: "window_snapshot_unavailable"};
   if (selection !== selectionEpoch) return {status: "disconnected"};
   if (expired(expires)) return {status: "timeout"};
   const found = [];
-  let unknownTab = false;
   for (const window of windows) {
     for (const tab of window.tabs) {
-      if (!windowTab(tab, window)) { unknownTab = true; continue; }
-      if (typeof (tab.pendingUrl ?? tab.url) !== "string" || !(tab.pendingUrl ?? tab.url)) unknownTab = true;
+      if (!windowTab(tab, window)) continue;
       const actual = observed(tab);
-      if (!actual || (operation === "find" ? actual.origin !== target.origin || actual.pathname !== target.pathname : actual.href !== target.href)) continue;
+      if (!actual || actual.origin !== target.origin || actual.pathname !== target.pathname) continue;
       const description = describe(tab, actual);
       if (!description) return {status: "response_too_large"};
       found.push(description);
     }
   }
-  if (operation === "find") return {status: "ok", tabs: found};
-  if (found.length > 1) return {status: "tab_ambiguous", tabs: found};
-  if (found.length === 1) return {status: "ok", tab: found[0], created: false};
-  // The accessible profile snapshot cannot establish global zero windows. Never create a window.
-  if (windows.length === 0) return {status: "no_regular_window"};
-  if (unknownTab) return {status: "window_snapshot_unavailable"};
-  // Avoid guessing where to write if several otherwise eligible windows are present.
-  const focused = windows.filter(window => window.focused === true);
-  const window = windows.length === 1 ? windows[0] : focused.length === 1 ? focused[0] : null;
-  if (!window || typeof window.focused !== "boolean" || !removed?.addListener || !activated?.addListener ||
+  return {status: "ok", tabs: found};
+}
+
+const unavailableTab = window => window.tabs.some(tab => !windowTab(tab, window) ||
+  typeof (tab.pendingUrl ?? tab.url) !== "string" || !(tab.pendingUrl ?? tab.url));
+const windowReady = window => typeof window.focused === "boolean" && !unavailableTab(window) &&
+  window.tabs.filter(tab => tab.active === true).length === 1;
+
+async function windowSnapshot(expires) {
+  windowRefs.clear();
+  const epoch = ++windowSnapshotEpoch;
+  const selection = selectionEpoch, activation = lastActivation, creation = windowCreationEpoch;
+  const windows = await inventory();
+  if (!windows || windows.some(window => typeof window.focused !== "boolean") ||
+      new Set(windows.map(window => window.id)).size !== windows.length) return {status: "window_snapshot_unavailable"};
+  if (await setupStatus() !== "ok" || selection !== selectionEpoch) return {status: "disconnected"};
+  if (expired(expires)) return {status: "timeout"};
+  if (epoch !== windowSnapshotEpoch || activation !== lastActivation || creation !== windowCreationEpoch) return {status: "window_snapshot_unavailable"};
+  const incomplete = windows.some(unavailableTab);
+  const result = windows.map(window => {
+    const ref = `${instance}.${crypto.randomUUID()}`;
+    const ready = !incomplete && windowReady(window);
+    windowRefs.set(ref, {window, selection, activation, creation, expires: Date.now() + 10000});
+    return {ref, focused: window.focused, ready};
+  });
+  return {status: "ok", windows: result, can_create_window: false};
+}
+
+async function open({url, window_ref}, expires) {
+  const proof = windowRefs.get(window_ref);
+  windowRefs.clear(); // A snapshot authorizes at most one attempt, even on failure.
+  windowSnapshotEpoch++;
+  if (!proof || expired(proof.expires) || proof.selection !== selectionEpoch || proof.activation !== lastActivation ||
+      proof.creation !== windowCreationEpoch || !windowReady(proof.window)) return {status: "window_snapshot_unavailable"};
+  const selection = proof.selection, target = httpURL(url);
+  const windows = await inventory();
+  if (!windows || windows.some(unavailableTab)) return {status: "window_snapshot_unavailable"};
+  const window = windows.find(item => item.id === proof.window.id);
+  if (!window || !windowReady(window) || window.focused !== proof.window.focused || window.tabs.length !== proof.window.tabs.length ||
+      window.tabs.some(tab => !proof.window.tabs.some(previous => previous.id === tab.id && previous.active === tab.active &&
+        previous.url === tab.url && previous.pendingUrl === tab.pendingUrl)) ||
+      proof.activation !== lastActivation || proof.creation !== windowCreationEpoch ||
+      !removed?.addListener || !activated?.addListener ||
       !windowFocusChanged?.addListener || tabs.size >= 256) {
     return {status: "window_snapshot_unavailable"};
   }
   const selected = window.tabs.filter(tab => regular(tab) && tab.windowId === window.id && tab.active === true);
-  if (selected.length !== 1 || await setupStatus() !== "ok" || selection !== selectionEpoch) return {status: "window_snapshot_unavailable"};
+  if (selected.length !== 1 || await setupStatus() !== "ok" || selection !== selectionEpoch ||
+      proof.activation !== lastActivation || proof.creation !== windowCreationEpoch || expired(proof.expires)) return {status: "window_snapshot_unavailable"};
   if (expired(expires)) return {status: "timeout"};
   const activation = lastActivation;
   const initialLoad = observeRedirect(target.href);
@@ -581,7 +618,7 @@ async function findOpen(operation, {url, include_private}, expires) {
         snapshot.focused !== window.focused) return {status: "open_unconfirmed"};
     const current = snapshot.tabs.find(item => item.id === tab.id);
     const active = snapshot.tabs.filter(item => item.active === true);
-    if (lastActivation !== activation || selection !== selectionEpoch || expired(expires) || !regular(current) || current.windowId !== window.id || current.active !== false ||
+    if (await setupStatus() !== "ok" || lastActivation !== activation || proof.creation !== windowCreationEpoch || selection !== selectionEpoch || expired(expires) || !regular(current) || current.windowId !== window.id || current.active !== false ||
         active.length !== 1 || active[0].id !== selected[0].id) return {status: "open_unconfirmed"};
     const description = describe(current, observed(current) ?? target);
     if (!description) return {status: "open_unconfirmed"};
@@ -818,12 +855,29 @@ async function qualifyWindow(expires, armID) {
   } catch (_) { return unavailable; }
 }
 
+async function runBackgroundJS(source) {
+  let run;
+  try {
+    const AsyncFunction = Object.getPrototypeOf(async function () {}).constructor;
+    run = new AsyncFunction('"use strict";\n' + source);
+  } catch (error) {
+    return {status: error?.name === "SyntaxError" ? "javascript_syntax_error" : "javascript_unavailable"};
+  }
+  try {
+    const value = await run();
+    const encoded = JSON.stringify(value === undefined ? null : value);
+    if (typeof encoded !== "string") return {status: "javascript_result_unavailable"};
+    if (wireSize(encoded) > 24000) return {status: "response_too_large"};
+    return {status: "ok", value: JSON.parse(encoded)};
+  } catch (_) { return {status: "javascript_failed"}; }
+}
+
 function uncertainStatus(operation, payload) {
   if (operation === "front_open_restore") return "safari_window_unconfirmed";
   if (operation === "qualify_window") return "unconfirmed";
   if (operation === "open") return "open_unconfirmed";
   if (operation === "close") return "cleanup_unconfirmed";
-  if (operation === "tab" || operation === "front_open" || (operation === "page" && pageWrites.has(payload?.kind))) return "action_unconfirmed";
+  if (operation === "tab" || operation === "front_open" || operation === "run_background_js" || (operation === "page" && pageWrites.has(payload?.kind))) return "action_unconfirmed";
   return null;
 }
 
@@ -839,6 +893,8 @@ async function execute(request, armID, authorize) {
   if (status !== "ok") { bufferedImage = undefined; return {status}; }
   if (expired(expires)) return {status: "timeout"};
   if (operation === "status") return {status: "ok"};
+  if (operation === "run_background_js") return runBackgroundJS(payload.source);
+  if (operation === "window_snapshot") return windowSnapshot(expires);
   if (operation === "list") return listTabs(expires);
   if (operation === "page") return page(payload, expires);
   if (operation === "tab") return tabOperation(payload, expires);
@@ -847,7 +903,8 @@ async function execute(request, armID, authorize) {
   if (operation === "front_open") return frontOpen(payload, expires);
   if (operation === "read") return read(payload, expires);
   if (operation === "close") return closeOwned(payload, expires);
-  return findOpen(operation, payload, expires);
+  if (operation === "open") return open(payload, expires);
+  return find(payload, expires);
 }
 
 function bound(answer, operation) {
@@ -923,7 +980,7 @@ function schedule(delay = liveImage() ? imagePollInterval : interval) {
 
 function resetSelection() {
   for (const entry of tabs.values()) entry.initialLoad?.stop();
-  selectionEpoch++; readPinQualified = false; bufferedImage = undefined; qualificationArm = undefined; refs.clear(); tabs.clear();
+  selectionEpoch++; windowSnapshotEpoch++; readPinQualified = false; bufferedImage = undefined; qualificationArm = undefined; refs.clear(); tabs.clear(); windowRefs.clear();
 }
 
 function configure(profile) {
