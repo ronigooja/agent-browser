@@ -66,7 +66,7 @@ async function harness({windows = [], grant = true, privateAccess = false, ignor
       create: async properties => {
         windowCreates.push(properties);
         if (qualificationThrows) throw Error("reply lost");
-        const created = {id: 10, type: "normal", incognito: false, focused: false,
+        const created = {id: 10, type: "normal", incognito: false, focused: properties.focused,
           tabs: [{...existing, windowId: 10, url: qualificationEvent === "redirect" ? `${url}different` : properties.url}]};
         windows = [created];
         onCreated.fire(qualificationEvent === "other_window" ? {id: 11} : created);
@@ -141,6 +141,80 @@ async function qualificationHarness(options) {
 
 const qualificationReply = (status, reason) => ({v: 3, id: "c".repeat(32), status, ...(reason ? {reason} : {})});
 const qualificationBlock = reason => qualificationReply("qualification_blocked", reason);
+
+async function frontWindowHarness(options = {}) {
+  const id = "e".repeat(32);
+  let next, result, authorizations = 0;
+  const browser = await harness({...options, nativeMessage: async message => {
+    if (message.phase === "pull") { const grant = next; next = undefined; return grant; }
+    if (message.phase === "check_front_window") {
+      assert.deepEqual(JSON.parse(JSON.stringify(message)), {v: 3, phase: "check_front_window", instance: browser.instance,
+        selectedProfile: browser.profile, id});
+      authorizations++;
+      return options.authorize ? options.authorize(browser) : {status: "front_window_authorized", expires: Date.now() + 250};
+    }
+    if (message.phase === "result") result = JSON.parse(JSON.stringify(message.answer));
+  }});
+  return {...browser, authorizations: () => authorizations, request: async ({payload = {}, profile = browser.profile,
+    instance = browser.instance, expires = Date.now() + 4000, extras} = {}) => {
+    result = undefined;
+    next = {status: "claimed", profile, instance, ...extras,
+      request: {v: 3, id, operation: "front_open_restore", payload, expires}};
+    await browser.poll();
+    if (!result) return undefined;
+    assert.equal(result.id, id);
+    assert.equal(result.v, 3);
+    const {v, id: _id, ...reply} = result;
+    return reply;
+  }};
+}
+
+test("front window requires the explicit authenticated operation and creates only about:blank", async () => {
+  const browser = await frontWindowHarness();
+  assert.equal((await browser.call("open", {url})).status, "no_regular_window");
+  assert.equal((await browser.call("front_open", {url})).status, "no_regular_window");
+  assert.equal((await browser.call("front_open_restore", {})).status, "safari_window_blocked");
+  assert.deepEqual(await browser.request({payload: {url}}), {status: "invalid_request"});
+  assert.equal(await browser.request({profile: randomUUID()}), undefined);
+  assert.equal(await browser.request({instance: randomUUID()}), undefined);
+  assert.equal(await browser.request({extras: {arm: randomUUID()}}), undefined);
+  assert.equal(browser.authorizations(), 0);
+  assert.equal(browser.windowCreates.length, 0);
+  assert.deepEqual(await browser.request(), {status: "safari_window_candidate"});
+  assert.equal(browser.authorizations(), 1);
+  assert.deepEqual({...browser.windowCreates[0]}, {url: "about:blank", type: "normal", focused: true, incognito: false});
+  assert.deepEqual(browser.counters(), {scripts: 0, creates: 0, closes: 0, focuses: 0, captures: 0});
+  assert.deepEqual(browser.updates, []);
+});
+
+test("front window checks an unfiltered snapshot and does not create after a refusal or stale authorization", async () => {
+  const cases = [
+    [{windows: [{id: 7, incognito: true}]}, "extension_windows_present", 0],
+    [{windows: [{type: "popup"}]}, "extension_windows_present", 0],
+    [{getAll: async options => { assert.deepEqual({...options}, {populate: false}); return null; }}, "window_snapshot_unavailable", 0],
+    [{grant: false}, "permissions_unverified", 0],
+    [{authorize: async () => ({status: "result_rejected"})}, "foreground_unverified", 1],
+    [{authorize: async () => ({status: "front_window_authorized", expires: Date.now() - 250})}, "lease_expired", 1],
+    [{authorize: async browser => { browser.advance(5000); return {status: "front_window_authorized", expires: Date.now() + 250}; }}, "lease_expired", 1],
+    [{authorize: async browser => { browser.fireFocus(7); return {status: "front_window_authorized", expires: Date.now() + 250}; }}, "foreground_unverified", 1],
+  ];
+  for (const [options, reason, calls] of cases) {
+    const browser = await frontWindowHarness(options);
+    assert.deepEqual(await browser.request(), {status: "safari_window_blocked", reason});
+    assert.equal(browser.authorizations(), calls);
+    assert.equal(browser.windowCreates.length, 0);
+  }
+});
+
+test("front window ambiguity exposes no handles and the poll never replays create", async () => {
+  for (const options of [{qualificationThrows: true}, {qualificationEvent: "other_window"}, {qualificationEvent: "redirect"}]) {
+    const browser = await frontWindowHarness(options);
+    assert.deepEqual(await browser.request(), {status: "safari_window_unconfirmed"});
+    await browser.poll();
+    assert.equal(browser.windowCreates.length, 1);
+    assert.deepEqual(browser.counters(), {scripts: 0, creates: 0, closes: 0, focuses: 0, captures: 0});
+  }
+});
 
 test("qualification requires the exact bundled popup and grant, and yields only a one-shot fixture candidate", async () => {
   const browser = await qualificationHarness();

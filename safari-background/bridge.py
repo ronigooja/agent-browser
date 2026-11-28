@@ -14,7 +14,7 @@ LIMIT = 65536
 VERSION = 3
 MAX_TIMEOUT = 300
 OPERATIONS = {"status", "find", "open", "read", "close", "list", "page", "tab", "front_open", "capture", "capture_chunk",
-              "qualify_window", "qualify_window_diagnose"}
+              "qualify_window", "qualify_window_diagnose", "front_open_restore"}
 PAGE_MUTATIONS = ("click", "scroll", "fill", "select", "press", "submit")
 QUALIFICATION_BLOCK_REASONS = frozenset((
     "arm_missing_or_invalid", "safari_not_running", "foreground_unverified", "screen_capture_unavailable",
@@ -25,6 +25,10 @@ QUALIFICATION_DIAGNOSTIC_REASONS = frozenset((
     "safari_not_running", "foreground_unverified", "screen_capture_unavailable", "quartz_snapshot_unavailable",
     "quartz_owner_unverified", "accessibility_untrusted", "accessibility_timeout_configuration_failed",
     "accessibility_query_failed", "accessibility_result_invalid", "safari_windows_present", "lease_expired",
+))
+FRONT_WINDOW_BLOCK_REASONS = frozenset((
+    "safari_not_running", "foreground_unverified", "console_unverified", "extension_not_fresh", "mailbox_unavailable",
+    "lease_expired", "permissions_unverified", "window_snapshot_unavailable", "extension_windows_present",
 ))
 DEFAULT_BINARY = Path.home() / "Applications/AgentBrowserSafari.app/Contents/MacOS/AgentBrowserSafari"
 
@@ -53,7 +57,8 @@ def request(operation, payload, timeout):
         return {"status": "invalid_request"}
     qualification = operation == "qualify_window"
     diagnostic = operation == "qualify_window_diagnose"
-    if (qualification or diagnostic) and payload:
+    front_window = operation == "front_open_restore"
+    if (qualification or diagnostic or front_window) and payload:
         return {"status": "invalid_request"}
     frame = {}
     if not diagnostic:
@@ -66,7 +71,8 @@ def request(operation, payload, timeout):
         return {"status": "extension_required"}
     message_id = secrets.token_hex(16)
     expires = math.ceil((time.time() + timeout) * 1000)
-    uncertain = ("unconfirmed" if qualification else "open_unconfirmed" if operation == "open" else "cleanup_unconfirmed" if operation == "close"
+    uncertain = ("safari_window_unconfirmed" if front_window else "unconfirmed" if qualification else
+                 "open_unconfirmed" if operation == "open" else "cleanup_unconfirmed" if operation == "close"
                  else "action_unconfirmed" if operation in ("tab", "front_open") or (
                      operation == "page" and payload.get("kind") in PAGE_MUTATIONS) else None)
     try:
@@ -91,6 +97,18 @@ def request(operation, payload, timeout):
             return {"status": "disconnected", "update_required": True}
         if reply["v"] != VERSION:
             raise ValueError
+        if front_window:
+            status = reply["status"]
+            if (set(reply) == {"v", "id", "status", "focus", "verification_required"}
+                    and status == "safari_window_candidate" and reply["verification_required"] is True
+                    and reply["focus"] in ("restored", "already_safari", "user_changed", "unconfirmed")):
+                return {"status": status, "focus": reply["focus"], "verification_required": True}
+            if (set(reply) == {"v", "id", "status", "reason"} and status == "safari_window_blocked"
+                    and isinstance(reply["reason"], str) and reply["reason"] in FRONT_WINDOW_BLOCK_REASONS):
+                return {"status": status, "reason": reply["reason"]}
+            if set(reply) == {"v", "id", "status"} and status == "invalid_request":
+                return {"status": "disconnected", "update_required": True}
+            return {"status": uncertain}
         if qualification or diagnostic:
             success = "qualification_ready" if diagnostic else "candidate_observed"
             if set(reply) == {"v", "id", "status"} and reply["status"] == success:

@@ -8,7 +8,7 @@ enum IPC {
     static let version: Int64 = 3
     static let limit = 65_536
     static let stateLimit = 262_144
-    static let operations: Set<String> = ["status", "find", "open", "read", "close", "list", "page", "tab", "front_open", "capture", "capture_chunk", "qualify_window", "qualify_window_diagnose"]
+    static let operations: Set<String> = ["status", "find", "open", "read", "close", "list", "page", "tab", "front_open", "front_open_restore", "capture", "capture_chunk", "qualify_window", "qualify_window_diagnose"]
     static let qualificationLifetime: Int64 = 120_000
     static let pageMutations: Set<String> = ["click", "scroll", "fill", "select", "press", "submit"]
     static var now: Int64 { Int64(Date().timeIntervalSince1970 * 1000) }
@@ -53,6 +53,44 @@ enum IPC {
         return ["v": version, "id": id, "status": "unconfirmed"]
     }
 
+    enum FrontWindowBlock: String {
+        case safariNotRunning = "safari_not_running"
+        case foregroundUnverified = "foreground_unverified"
+        case consoleUnverified = "console_unverified"
+        case extensionNotFresh = "extension_not_fresh"
+        case mailboxUnavailable = "mailbox_unavailable"
+        case leaseExpired = "lease_expired"
+        case permissionsUnverified = "permissions_unverified"
+        case windowSnapshotUnavailable = "window_snapshot_unavailable"
+        case extensionWindowsPresent = "extension_windows_present"
+
+        func response(id: String) -> [String: Any] {
+            ["v": IPC.version, "id": id, "status": "safari_window_blocked", "reason": rawValue]
+        }
+
+        var allowedFromExtension: Bool {
+            switch self {
+            case .foregroundUnverified, .leaseExpired, .permissionsUnverified,
+                 .windowSnapshotUnavailable, .extensionWindowsPresent: return true
+            default: return false
+            }
+        }
+    }
+
+    static func frontWindowAnswer(_ answer: [String: Any], id: String) -> [String: Any] {
+        if integer(answer["v"]) == version, answer["id"] as? String == id {
+            let status = answer["status"] as? String
+            if Set(answer.keys) == ["v", "id", "status"], status == "safari_window_candidate" { return answer }
+            if Set(answer.keys) == ["v", "id", "status", "reason"], status == "safari_window_blocked",
+               let raw = answer["reason"] as? String, let reason = FrontWindowBlock(rawValue: raw), reason.allowedFromExtension {
+                return reason.response(id: id)
+            }
+        }
+        return ["v": version, "id": id, "status": "safari_window_unconfirmed"]
+    }
+
+    enum FrontGate: String, Codable { case ready, checking, authorized }
+
     struct Binding: Codable, Equatable {
         let profile: UUID
         let instance: UUID
@@ -61,6 +99,7 @@ enum IPC {
     struct Presence: Codable {
         let sender: Binding
         let received: Int64
+        var frontWindowCapable: Bool? = nil
     }
 
     struct QualificationArm: Codable {
@@ -78,6 +117,8 @@ enum IPC {
         var claim: Binding?
         var result: Data?
         var qualificationArmID: UUID? = nil
+        var frontGate: FrontGate? = nil
+        var frontDispatchExpiry: Int64? = nil
 
         mutating func take(_ sender: Binding, now: Int64) -> Bool {
             guard expires > now, profile == sender.profile, claim == nil,

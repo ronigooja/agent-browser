@@ -8,6 +8,7 @@ const requestID = /^[\da-f]{32}$/;
 const limit = 65536;
 const version = 3;
 const qualificationURL = "https://example.com/#agent-browser-zero-window";
+const frontWindowURL = "about:blank";
 const qualificationLifetime = 120000;
 const imageLimit = 12 * 1024 * 1024;
 const imageChunkSize = 48000;
@@ -58,7 +59,7 @@ function validPayload(operation, data) {
   const ref = value => typeof value === "string" && value.length === 73 && value.split(".").every(part => uuid.test(part));
   const selector = value => typeof value === "string" && value.length > 0 && value.length <= 2000;
   const pinned = () => ref(data.ref) && !!httpURL(data.expected_url);
-  if (operation === "status" || operation === "list" || operation === "qualify_window") return only();
+  if (operation === "status" || operation === "list" || operation === "qualify_window" || operation === "front_open_restore") return only();
   if (operation === "find" || operation === "open" || operation === "front_open") return only("url") && !!httpURL(data.url);
   if (operation === "tab") return pinned() && only("ref", "expected_url", "kind", "url") &&
     ["navigate", "activate", "close"].includes(data.kind) && (data.kind === "navigate" ? !!httpURL(data.url) : !("url" in data));
@@ -591,6 +592,55 @@ async function frontOpen({url}, expires) {
   } catch (_) { return actionUnconfirmed; }
 }
 
+async function frontOpenRestore(expires, authorize) {
+  const unavailable = {status: "safari_window_unconfirmed"};
+  const blocked = reason => ({status: "safari_window_blocked", reason});
+  if (!authorize) return blocked("foreground_unverified");
+  if (!windowCreated?.addListener || !windowFocusChanged?.addListener ||
+      typeof browser.windows?.getAll !== "function" || typeof browser.windows?.create !== "function") {
+    return blocked("window_snapshot_unavailable");
+  }
+  const selection = selectionEpoch;
+  const selectionBlock = () => expired(expires) ? "lease_expired" : selection !== selectionEpoch ? "permissions_unverified" : null;
+  let reason = selectionBlock();
+  if (reason) return blocked(reason);
+  try { if (await setupStatus() !== "ok") return blocked("permissions_unverified"); }
+  catch (_) { return blocked("permissions_unverified"); }
+  const activation = lastActivation, creation = windowCreationEpoch;
+  const snapshotBlock = async () => {
+    // Snapshot the whole extension's view, without windowTypes or eligibility filtering.
+    let windows;
+    try { windows = await browser.windows.getAll({populate: false}); }
+    catch (_) { return "window_snapshot_unavailable"; }
+    if (!Array.isArray(windows)) return "window_snapshot_unavailable";
+    return windows.length ? "extension_windows_present" : null;
+  };
+  const stabilityBlock = () => selectionBlock() ?? (windowCreationEpoch !== creation ? "extension_windows_present" :
+    lastActivation !== activation ? "foreground_unverified" : null);
+  reason = (await snapshotBlock()) ?? stabilityBlock();
+  if (reason) return blocked(reason);
+  let authorization;
+  try { authorization = await authorize(); }
+  catch (_) { return blocked("foreground_unverified"); }
+  if (authorization?.status !== "front_window_authorized" || !Number.isSafeInteger(authorization.expires)) return blocked("foreground_unverified");
+  reason = (await snapshotBlock()) ?? stabilityBlock();
+  if (reason) return blocked(reason);
+  if (expired(authorization.expires)) return blocked("lease_expired");
+
+  // Never send caller data to windows.create, navigate the candidate, register its tab, or allocate ownership.
+  try {
+    const created = await browser.windows.create({url: frontWindowURL, type: "normal", focused: true, incognito: false});
+    const after = await browser.windows.getAll({populate: true});
+    const candidate = Array.isArray(after) && after.length === 1 ? after[0] : null;
+    const tab = Array.isArray(candidate?.tabs) && candidate.tabs.length === 1 ? candidate.tabs[0] : null;
+    if (await setupStatus() !== "ok" || selectionBlock() || windowCreationEpoch !== creation + 1 ||
+        !normal(created) || created.focused !== true || !normal(candidate) || candidate.focused !== true ||
+        candidate.id !== created.id || lastCreatedWindow !== created.id || !regular(tab) || tab.windowId !== candidate.id ||
+        tab.active !== true || tab.url !== frontWindowURL || (tab.pendingUrl !== undefined && tab.pendingUrl !== frontWindowURL)) return unavailable;
+    return {status: "safari_window_candidate"};
+  } catch (_) { return unavailable; }
+}
+
 async function qualifyWindow(expires, armID) {
   const arm = qualificationArm;
   const unavailable = {status: "unconfirmed"};
@@ -637,6 +687,7 @@ async function qualifyWindow(expires, armID) {
 }
 
 function uncertainStatus(operation, payload) {
+  if (operation === "front_open_restore") return "safari_window_unconfirmed";
   if (operation === "qualify_window") return "unconfirmed";
   if (operation === "open") return "open_unconfirmed";
   if (operation === "close") return "cleanup_unconfirmed";
@@ -644,10 +695,11 @@ function uncertainStatus(operation, payload) {
   return null;
 }
 
-async function execute(request, armID) {
+async function execute(request, armID, authorize) {
   const {operation, payload, expires} = request;
   if (!validPayload(operation, payload) || !Number.isSafeInteger(expires)) return {status: "invalid_request"};
   if (operation === "qualify_window") return qualifyWindow(expires, armID);
+  if (operation === "front_open_restore") return frontOpenRestore(expires, authorize);
   if (expired(expires)) return {status: "timeout"};
   const selection = selectionEpoch;
   const status = await setupStatus();
@@ -692,7 +744,7 @@ async function poll(profile) {
     return;
   }
   if (profile !== enabledProfile) return;
-  const grant = await native("pull", {selectedProfile: profile});
+  const grant = await native("pull", {selectedProfile: profile, frontWindow: 1});
   const request = grant?.request;
   if (grant?.status !== "claimed" || typeof grant.profile !== "string" || grant.profile.toLowerCase() !== profile ||
       typeof grant.instance !== "string" || grant.instance.toLowerCase() !== instance ||
@@ -702,9 +754,13 @@ async function poll(profile) {
       (!exact(grant, ["status", "profile", "instance", "request", "arm"]) || typeof grant.arm !== "string" ||
        grant.arm.length !== 36 || !uuid.test(grant.arm) || request.id.length !== 32 ||
        !exact(request, ["v", "id", "operation", "payload", "expires"]))) return;
+  if (request.operation === "front_open_restore" &&
+      (!exact(grant, ["status", "profile", "instance", "request"]) || request.id.length !== 32 ||
+       !exact(request, ["v", "id", "operation", "payload", "expires"]))) return;
   if (selection !== selectionEpoch) return;
   let result;
-  try { result = await execute(request, typeof grant.arm === "string" ? grant.arm.toLowerCase() : undefined); }
+  try { result = await execute(request, typeof grant.arm === "string" ? grant.arm.toLowerCase() : undefined,
+    () => native("check_front_window", {selectedProfile: profile, id: request.id})); }
   catch (_) { result = {status: uncertainStatus(request.operation, request.payload) ?? "browser_error"}; }
   if (selection !== selectionEpoch && !(request.operation === "qualify_window" && result.status === "qualification_blocked")) {
     result = {status: uncertainStatus(request.operation, request.payload) ?? "disconnected"};

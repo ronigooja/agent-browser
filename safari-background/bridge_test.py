@@ -104,6 +104,7 @@ class BridgeTest(unittest.TestCase):
                                                 ("page", {"kind": "click"}, "action_unconfirmed"),
                                                 ("tab", {"kind": "navigate"}, "action_unconfirmed"),
                                                 ("front_open", {}, "action_unconfirmed"),
+                                                ("front_open_restore", {}, "safari_window_unconfirmed"),
                                                 ("open", {}, "open_unconfirmed"),
                                                 ("close", {}, "cleanup_unconfirmed"),
                                                 ("qualify_window", {}, "unconfirmed"),
@@ -111,6 +112,30 @@ class BridgeTest(unittest.TestCase):
                                                 ("capture", {}, "timeout")):
                 with self.subTest(operation=operation, payload=payload):
                     self.assertEqual(bridge.request(operation, payload, 5), {"status": status})
+
+    def test_front_window_accepts_only_empty_payload_and_fixed_metadata(self):
+        operation = "front_open_restore"
+        with patch.object(bridge.subprocess, "run") as run:
+            for payload in (None, {"url": "https://example.com/private"}, {"approved": True}):
+                self.assertEqual(bridge.request(operation, payload, 5), {"status": "invalid_request"})
+            run.assert_not_called()
+        unknown = {"status": "safari_window_unconfirmed"}
+        candidate = {"status": "safari_window_candidate", "focus": "restored", "verification_required": True}
+        cases = [(candidate, candidate), (unknown, unknown), ({**candidate, "ref": "unsafe"}, unknown),
+                 ({**candidate, "focus": "unsafe"}, unknown), ({**candidate, "verification_required": 1}, unknown),
+                 ({"status": "safari_window_blocked", "reason": "unknown"}, unknown)]
+        for reason in bridge.FRONT_WINDOW_BLOCK_REASONS:
+            refusal = {"status": "safari_window_blocked", "reason": reason}
+            cases.append((refusal, refusal))
+        for reply, expected in cases:
+            def host(argv, **kwargs):
+                frame = json.loads(kwargs["input"])
+                self.assertEqual((frame["operation"], frame["payload"]), (operation, {}))
+                return subprocess.CompletedProcess(argv, 0, json.dumps({"v": 3, "id": frame["id"], **reply}).encode())
+
+            with self.subTest(reply=reply), patch.object(bridge.subprocess, "run", side_effect=host) as run:
+                self.assertEqual(bridge.request(operation, {}, 5), expected)
+                run.assert_called_once()
 
     def test_uninstall_plan_requires_user_action_without_dispatch(self):
         with patch.object(bridge.subprocess, "run") as run:

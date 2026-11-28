@@ -28,10 +28,12 @@ final class SafariWebExtensionHandler: NSObject, NSExtensionRequestHandling {
     }
 
     private func exchange(_ phase: String, message: [String: Any], sender: IPC.Binding) throws -> [String: Any] {
-        guard ["pull", "result", "arm_qualification"].contains(phase) else { throw IPCError("invalid_request") }
+        guard ["pull", "result", "arm_qualification", "check_front_window"].contains(phase) else { throw IPCError("invalid_request") }
         guard let selected = (message["selectedProfile"] as? String).flatMap(UUID.init(uuidString:)),
               selected == sender.profile else { throw IPCError("wrong_profile") }
-        return try IPC.access(IPC.root(sender.profile)) { state, update in
+        let root = try IPC.root(sender.profile)
+        if phase == "check_front_window" { return try checkFrontWindow(message, root: root, sender: sender) }
+        return try IPC.access(root) { state, update in
             let now = IPC.now
             if phase == "arm_qualification" {
                 guard Set(message.keys) == ["v", "phase", "instance", "selectedProfile"] else { throw IPCError("invalid_request") }
@@ -45,11 +47,11 @@ final class SafariWebExtensionHandler: NSObject, NSExtensionRequestHandling {
                         "arm": arm.id.uuidString]
             }
             if phase == "pull" {
-                // Retain an expired qualification claim until the host can tell whether it was dispatched.
-                if let lease = state.lease, lease.qualificationArmID == nil, lease.expires <= now { state.lease = nil; update = true }
+                // Retain an expired special lease until its host can classify dispatch.
+                if let lease = state.lease, lease.qualificationArmID == nil, lease.frontGate == nil, lease.expires <= now { state.lease = nil; update = true }
                 if let arm = state.qualificationArm, arm.expires <= now { state.qualificationArm = nil; update = true }
                 // Only the browser-verified profile chooses a directory. No message can select a profile.
-                state.presence = IPC.Presence(sender: sender, received: now)
+                state.presence = IPC.Presence(sender: sender, received: now, frontWindowCapable: IPC.integer(message["frontWindow"]) == 1)
                 update = true
                 guard var lease = state.lease, lease.take(sender, now: now) else { return ["status": "empty"] }
                 let request = try IPC.object(lease.request)
@@ -64,6 +66,11 @@ final class SafariWebExtensionHandler: NSObject, NSExtensionRequestHandling {
                   answer["id"] as? String == id, answer["status"] is String else { throw IPCError("result_rejected") }
             if lease.qualificationArmID != nil {
                 lease.result = try IPC.json(IPC.qualificationAnswer(answer, id: id))
+            } else if lease.frontGate != nil {
+                let clean = IPC.frontWindowAnswer(answer, id: id)
+                let attempted = clean["status"] as? String != "safari_window_blocked"
+                guard !attempted || lease.frontGate == .authorized else { throw IPCError("result_rejected") }
+                lease.result = try IPC.json(clean)
             } else {
                 lease.result = try IPC.json(answer)
             }
@@ -71,5 +78,34 @@ final class SafariWebExtensionHandler: NSObject, NSExtensionRequestHandling {
             update = true
             return ["status": "accepted"]
         }
+    }
+
+    private func checkFrontWindow(_ message: [String: Any], root: URL, sender: IPC.Binding) throws -> [String: Any] {
+        guard Set(message.keys) == ["v", "phase", "instance", "selectedProfile", "id"],
+              let id = IPC.id(message["id"]) else { throw IPCError("invalid_request") }
+        try IPC.access(root) { state, update in
+            guard var lease = state.lease, lease.frontGate == .ready, state.presence?.sender == sender,
+                  state.presence?.frontWindowCapable == true,
+                  lease.accepts(sender, id: id, now: IPC.now) else { throw IPCError("result_rejected") }
+            lease.frontGate = .checking
+            state.lease = lease
+            update = true
+        }
+        // Wait briefly for the already-running caller to check focus; hold no mailbox lock while waiting.
+        let deadline = ProcessInfo.processInfo.systemUptime + 0.35
+        repeat {
+            do {
+                let dispatchExpiry = try IPC.access(root) { state, _ -> Int64? in
+                    guard let lease = state.lease, state.presence?.sender == sender,
+                          lease.accepts(sender, id: id, now: IPC.now) else { throw IPCError("result_rejected") }
+                    guard lease.frontGate == .authorized else { return nil }
+                    guard let expiry = lease.frontDispatchExpiry, expiry > IPC.now else { throw IPCError("result_rejected") }
+                    return expiry
+                }
+                if let dispatchExpiry { return ["status": "front_window_authorized", "expires": dispatchExpiry] }
+            } catch let error as IPCError where error.status == "busy" { /* Host is checking. */ }
+            Thread.sleep(forTimeInterval: 0.01)
+        } while ProcessInfo.processInfo.systemUptime < deadline
+        throw IPCError("result_rejected")
     }
 }
