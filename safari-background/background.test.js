@@ -67,7 +67,9 @@ async function harness({windows = [], grant = true, privateAccess = false, ignor
         windowCreates.push(properties);
         if (qualificationThrows) throw Error("reply lost");
         const created = {id: 10, type: "normal", incognito: false, focused: properties.focused,
-          tabs: [{...existing, windowId: 10, url: qualificationEvent === "redirect" ? `${url}different` : properties.url}]};
+          tabs: [{...existing, windowId: 10, url: qualificationEvent === "redirect" ? `${url}different` : properties.url,
+            ...(qualificationEvent === "inactive" ? {active: false} : {}),
+            ...(qualificationEvent === "pending" ? {pendingUrl: url} : {})}]};
         windows = [created];
         onCreated.fire(qualificationEvent === "other_window" ? {id: 11} : created);
         if (qualificationEvent === "focus") onFocusChanged.fire(10);
@@ -228,6 +230,12 @@ test("front window trace is opt-in, strictly framed, and reports only bounded ch
   const failed = await frontWindowHarness({qualificationEvent: "other_window"});
   assert.deepEqual(await failed.request({requestExtras: {trace_front_window: true}}),
     {status: "safari_window_unconfirmed", trace_stage: "postcheck_failed", trace_checks: 256});
+  for (const [qualificationEvent, bit] of [["inactive", 2048], ["redirect", 4096], ["pending", 8192]]) {
+    const failedTab = await frontWindowHarness({qualificationEvent});
+    assert.deepEqual(await failedTab.request({requestExtras: {trace_front_window: true}}),
+      {status: "safari_window_unconfirmed", trace_stage: "postcheck_failed", trace_checks: bit});
+    assert.equal(failedTab.windowCreates.length, 1);
+  }
   const snapshot = await frontWindowHarness({getAll: async options => {
     if (options.populate) throw Error("snapshot rejected");
     return [];

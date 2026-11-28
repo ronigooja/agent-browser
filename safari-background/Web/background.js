@@ -641,7 +641,8 @@ async function frontOpenRestore(expires, authorize, trace) {
     if (failed(await setupStatus() !== "ok", 1) || failed(selectionBlock(), 2) || failed(windowCreationEpoch !== creation + 1, 4) ||
         failed(!normal(created), 8) || failed(created.focused !== true, 16) || failed(!normal(candidate), 32) || failed(candidate.focused !== true, 64) ||
         failed(candidate.id !== created.id, 128) || failed(lastCreatedWindow !== created.id, 256) || failed(!regular(tab), 512) || failed(tab.windowId !== candidate.id, 1024) ||
-        failed(tab.active !== true || tab.url !== frontWindowURL || (tab.pendingUrl !== undefined && tab.pendingUrl !== frontWindowURL), 2048)) {
+        failed(tab.active !== true, 2048) || failed(tab.url !== frontWindowURL, 4096) ||
+        failed(tab.pendingUrl !== undefined && tab.pendingUrl !== frontWindowURL, 8192)) {
       return trace ? {...unavailable, trace_stage: "postcheck_failed", trace_checks: checks} : unavailable;
     }
     return trace ? {status: "safari_window_candidate", trace_stage: "candidate", trace_checks: checks} : {status: "safari_window_candidate"};
