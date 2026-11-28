@@ -175,7 +175,7 @@ async function frontWindowHarness(options = {}) {
   }};
 }
 
-test("front window requires the explicit authenticated operation and creates only about:blank", async () => {
+test("front window requires the explicit authenticated operation and creates only the packaged page", async () => {
   const browser = await frontWindowHarness();
   assert.equal((await browser.call("open", {url})).status, "no_regular_window");
   assert.equal((await browser.call("front_open", {url})).status, "no_regular_window");
@@ -188,7 +188,7 @@ test("front window requires the explicit authenticated operation and creates onl
   assert.equal(browser.windowCreates.length, 0);
   assert.deepEqual(await browser.request(), {status: "safari_window_candidate"});
   assert.equal(browser.authorizations(), 1);
-  assert.deepEqual({...browser.windowCreates[0]}, {url: "about:blank", type: "normal", focused: true, incognito: false});
+  assert.deepEqual({...browser.windowCreates[0]}, {url: "safari-extension://test/focus-window.html", type: "normal", focused: true, incognito: false});
   assert.deepEqual(browser.counters(), {scripts: 0, creates: 0, closes: 0, focuses: 0, captures: 0});
   assert.deepEqual(browser.updates, []);
 });
@@ -227,8 +227,8 @@ test("front window trace is opt-in, strictly framed, and reports only bounded ch
   assert.equal(await browser.request({requestExtras: {trace_front_window: false}}), undefined);
   assert.equal(await browser.request({requestExtras: {trace_front_window: true, extra: true}}), undefined);
   assert.deepEqual(await browser.request({requestExtras: {trace_front_window: true}}),
-    {status: "safari_window_candidate", trace_stage: "fixture_candidate", trace_checks: 0});
-  assert.equal(browser.windowCreates[0].url, "http://127.0.0.1:8765/safari-focus.html");
+    {status: "safari_window_candidate", trace_stage: "packaged_candidate", trace_checks: 0});
+  assert.equal(browser.windowCreates[0].url, "safari-extension://test/focus-window.html");
   const rejected = await frontWindowHarness({qualificationThrows: true});
   assert.deepEqual(await rejected.request({requestExtras: {trace_front_window: true}}),
     {status: "safari_window_unconfirmed", trace_stage: "create_rejected"});
@@ -253,7 +253,7 @@ test("front window trace is opt-in, strictly framed, and reports only bounded ch
 });
 
 test("front window only settles a missing URL on the same tab within the bounded read budget", async () => {
-  const fixture = "http://127.0.0.1:8765/safari-focus.html";
+  const fixture = "safari-extension://test/focus-window.html";
   for (const [urls, expected, samples, bits, replacement, pending, snapshotDelay] of [
     [[undefined, fixture], "safari_window_candidate", 2, 1 << 16],
     [["", fixture], "safari_window_candidate", 2, 1 << 16],

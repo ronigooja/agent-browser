@@ -51,7 +51,7 @@ final class SafariWebExtensionHandler: NSObject, NSExtensionRequestHandling {
                 if let lease = state.lease, lease.qualificationArmID == nil, lease.frontGate == nil, lease.expires <= now { state.lease = nil; update = true }
                 if let arm = state.qualificationArm, arm.expires <= now { state.qualificationArm = nil; update = true }
                 // Only the browser-verified profile chooses a directory. No message can select a profile.
-                state.presence = IPC.Presence(sender: sender, received: now, frontWindowCapable: IPC.integer(message["frontWindow"]) == 1)
+                state.presence = IPC.Presence(sender: sender, received: now, frontWindowVersion: IPC.integer(message["frontWindow"]))
                 update = true
                 guard var lease = state.lease, lease.take(sender, now: now) else { return ["status": "empty"] }
                 let request = try IPC.object(lease.request)
@@ -89,7 +89,7 @@ final class SafariWebExtensionHandler: NSObject, NSExtensionRequestHandling {
               let id = IPC.id(message["id"]) else { throw IPCError("invalid_request") }
         try IPC.access(root) { state, update in
             guard var lease = state.lease, lease.frontGate == .ready, state.presence?.sender == sender,
-                  state.presence?.frontWindowCapable == true,
+                  state.presence?.frontWindowVersion == 2,
                   lease.accepts(sender, id: id, now: IPC.now) else { throw IPCError("result_rejected") }
             lease.frontGate = .checking
             state.lease = lease
