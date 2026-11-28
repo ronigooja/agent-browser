@@ -672,12 +672,15 @@ func verifyGate() -> Bool {
           IPC.qualificationAnswer(refusal, id: "wrong")["status"] as? String == "unconfirmed" else { return false }
     var frontWindow = diagnostic
     frontWindow["operation"] = "front_open_restore"
-    frontWindow["profile"] = profile.uuidString
+    var legacyFrontWindow = frontWindow
+    legacyFrontWindow["profile"] = profile.uuidString
     var unsafeFrontWindow = frontWindow
     unsafeFrontWindow["payload"] = ["url": "https://example.com/private"]
     let frontCandidate: [String: Any] = ["v": IPC.version, "id": id, "status": "safari_window_candidate"]
     guard let frontExpired = try? run(frontWindow, id: id), frontExpired["status"] as? String == "safari_window_blocked",
-          frontExpired["reason"] as? String == "lease_expired", let unsafe = try? run(unsafeFrontWindow, id: id),
+           frontExpired["reason"] as? String == "lease_expired",
+           let legacy = try? run(legacyFrontWindow, id: id), legacy["status"] as? String == "invalid_request",
+           let unsafe = try? run(unsafeFrontWindow, id: id),
           unsafe["status"] as? String == "invalid_request",
           IPC.frontWindowAnswer(frontCandidate, id: id)["status"] as? String == "safari_window_candidate",
           IPC.frontWindowAnswer(frontCandidate.merging(["ref": "unsafe"]) { first, _ in first }, id: id)["status"] as? String == "safari_window_unconfirmed",
@@ -823,7 +826,12 @@ if args.isEmpty {
     withExtendedLifetime(delegate) { app.run() }
     exit(0)
 }
-if args == ["verify-gate"] { exit(verifyGate() && verifySelection() ? 0 : 2) }
+if args == ["verify-gate"] {
+    let gateOK = verifyGate(), selectionOK = verifySelection()
+    if !gateOK { FileHandle.standardError.write(Data("Native request gate self-check failed\n".utf8)) }
+    if !selectionOK { FileHandle.standardError.write(Data("Safari profile selection self-check failed\n".utf8)) }
+    exit(gateOK && selectionOK ? 0 : 2)
+}
 guard args == ["ipc"] else { exit(2) }
 var id = ""
 var result: [String: Any]
