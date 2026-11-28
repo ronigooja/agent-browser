@@ -38,7 +38,9 @@ For an explicitly approved update, replace the existing signed app with a build 
 
 ## Removal assistance
 
-Use Safari Settings → Extensions to uninstall Agent Browser and check every named profile where it was enabled. If Safari did not already remove the companion app, `setup_extension` with `action: "cleanup_uninstall"` can move the default app to Trash after the user confirms browser removal and approves cleanup. Before cleanup, set `AGENT_BROWSER_SAFARI_TEAM_ID` in the MCP environment to the Apple Team ID from the trusted signing/provisioning configuration for your build—not a value read from the app being removed. Cleanup checks the host and nested extension against that identity and does not touch App Group data, profile settings, or custom companion paths. Clear obsolete MCP environment entries after cleanup.
+In Safari Settings → Extensions, select Agent Browser and click **Uninstall**. If Safari says the extension is part of `AgentBrowserSafari`, follow its Finder prompt to move the companion app to Trash. Return to Safari and verify the extension is absent from every named profile where it was enabled.
+
+If the companion remains after verified browser removal, `setup_extension` with `action: "cleanup_uninstall"` can move the default app to Trash after the user confirms removal and approves cleanup. Set `AGENT_BROWSER_SAFARI_TEAM_ID` to the Apple Team ID from the trusted signing configuration, not the app being removed. Cleanup verifies the host and nested extension and leaves App Group data, profile settings, and custom companion paths untouched. Clear obsolete MCP environment entries after cleanup.
 
 ## Internal adapter contract
 
