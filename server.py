@@ -27,6 +27,7 @@ INSTRUCTIONS = (
     "With browser_tabs, confirm the existing tab and profile before passing its candidate token. "
     "Only perform user-requested interactions. Obtain explicit approval for submission, publication, purchases, deletion, or other consequential actions, even if done by clicking or pressing a key. "
     "Chrome screenshots require a one-time toolbar permission; normal reads do not. A self-uninstall request or a disconnect is not proof of removal. Do not start cleanup until the user confirms removal and approves moving local files to Trash. "
+    "Safari front_open_restore is a separate opt-in action, not a read fallback. Use it only with approval to briefly activate Safari; confirm the actual window profile before sending a target URL. "
     "Do not retry an unconfirmed mutation or switch tabs/windows as a fallback."
 )
 
