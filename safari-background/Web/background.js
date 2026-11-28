@@ -26,6 +26,7 @@ const pageWrites = new Set(["click", "scroll", "fill", "select", "press", "submi
 const refs = new Map(), tabs = new Map();
 const interval = 1000;
 let enabledProfile;
+let observeFocusPageLoad;
 let timer;
 let polling = false;
 let selectionEpoch = 0;
@@ -628,6 +629,9 @@ async function frontOpenRestore(expires, authorize, trace) {
   if (expired(authorization.expires)) return blocked("lease_expired");
 
   // Never send caller data to windows.create, navigate the candidate, register its tab, or allocate ownership.
+  const loads = [];
+  const observe = tab => { if (loads.length < 4) loads.push({id: tab.id, windowId: tab.windowId}); };
+  observeFocusPageLoad = observe;
   let stage = "create_rejected";
   try {
     const created = await browser.windows.create({url: targetURL, type: "normal", focused: true, incognito: false});
@@ -698,9 +702,18 @@ async function frontOpenRestore(expires, authorize, trace) {
         return failure(4096, urlTrace(tab.url) | stop | await observeRejectedURL(tab, stop));
       }
       if (tab.pendingUrl !== undefined && tab.pendingUrl !== targetURL) return failure(8192);
+      if (!loads.some(load => load.id === tab.id && load.windowId === candidate.id)) {
+        if (attempt < 3 && Date.now() + recheckDelay < settleUntil) {
+          await new Promise(resolve => setTimeout(resolve, recheckDelay));
+          if (selectionBlock() || lastActivation !== firstActivation) return unavailable;
+          if (Date.now() < settleUntil) continue;
+        }
+        return trace ? {...unavailable, trace_stage: "page_load_unconfirmed"} : unavailable;
+      }
       return trace ? {status: "safari_window_candidate", trace_stage: "packaged_candidate", trace_checks: attempt << 16} : {status: "safari_window_candidate"};
     }
   } catch (_) { return trace ? {...unavailable, trace_stage: stage} : unavailable; }
+  finally { if (observeFocusPageLoad === observe) observeFocusPageLoad = undefined; }
 }
 
 async function qualifyWindow(expires, armID) {
@@ -806,7 +819,7 @@ async function poll(profile) {
     return;
   }
   if (profile !== enabledProfile) return;
-  const grant = await native("pull", {selectedProfile: profile, frontWindow: 2});
+  const grant = await native("pull", {selectedProfile: profile, frontWindow: 3});
   const request = grant?.request;
   if (grant?.status !== "claimed" || typeof grant.profile !== "string" || grant.profile.toLowerCase() !== profile ||
       typeof grant.instance !== "string" || grant.instance.toLowerCase() !== instance ||
@@ -890,9 +903,14 @@ async function setup(command) {
   return {status: enabledProfile === profile ? "enabled" : "identified", profile};
 }
 
-// No external/content-page message handler or command entry. Only the exact bundled popup can opt in/out.
+// Only the bundled popup controls setup. The bundled placement page can report its own load.
 let setupQueue = Promise.resolve();
 browser.runtime.onMessage.addListener((request, sender, respond) => {
+  if (request === "focus_window_loaded") {
+    if (sender.id === browser.runtime.id && sender.url === browser.runtime.getURL("focus-window.html") &&
+        sender.frameId === 0 && regular(sender.tab)) observeFocusPageLoad?.(sender.tab);
+    return false;
+  }
   if (sender.id !== browser.runtime.id || sender.url !== browser.runtime.getURL("setup.html") ||
       !["identify", "enable", "disable", "arm_qualification"].includes(request)) return false;
   setupQueue = setupQueue.then(() => setup(request)).then(respond, () => respond({status: "setup_unavailable"}));

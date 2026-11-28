@@ -321,7 +321,7 @@ func runFrontWindow(id: String, profile: UUID, browser: NSRunningApplication?, e
             if let reason = beforeDispatchBlock() { return reason }
             guard live() else { return .leaseExpired }
             let now = IPC.now
-            guard let presence = state.presence, presence.sender.profile == profile, presence.frontWindowVersion == 2,
+            guard let presence = state.presence, presence.sender.profile == profile, presence.frontWindowVersion == 3,
                   presence.received <= now, presence.received >= now - 4000 else { return .extensionNotFresh }
             var frame: [String: Any] = ["v": IPC.version, "id": id, "operation": "front_open_restore",
                                         "payload": [String: Any](), "expires": leaseExpiry]
@@ -351,7 +351,7 @@ func runFrontWindow(id: String, profile: UUID, browser: NSRunningApplication?, e
                     }
                     if lease.frontGate == .checking {
                         let now = IPC.now
-                        guard let presence = state.presence, presence.sender == lease.claim, presence.frontWindowVersion == 2,
+                        guard let presence = state.presence, presence.sender == lease.claim, presence.frontWindowVersion == 3,
                               presence.received <= now, presence.received >= now - 4000 else {
                             state.lease = nil
                             update = true

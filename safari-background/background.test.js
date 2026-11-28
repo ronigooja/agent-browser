@@ -15,7 +15,7 @@ const viewportCrop = {x: 0, y: 0, width: 800, height: 600, viewport_width: 800, 
 
 async function harness({windows = [], grant = true, privateAccess = false, ignoreDocumentTarget = false,
   getAll, nativeMessage, checkPrivate, pageResult, captureImage, operationChangedDocument = false,
-  captureEvent, redirect, qualificationEvent, qualificationThrows = false, checkGrant} = {}) {
+  captureEvent, redirect, qualificationEvent, qualificationThrows = false, checkGrant, focusPageSignal = "valid"} = {}) {
   let scripts = 0, creates = 0, closes = 0, focuses = 0, captures = 0;
   const windowCreates = [];
   let frameId = documentId;
@@ -62,7 +62,19 @@ async function harness({windows = [], grant = true, privateAccess = false, ignor
         if (captureEvent === "document") frameId = randomUUID();
         return captureImage;
       }},
-    windows: {getAll: getAll || (async () => windows), get: async () => window(), onFocusChanged, onCreated,
+    windows: {getAll: async options => {
+      const rows = getAll ? await getAll(options) : windows;
+      const target = browser.runtime.getURL("focus-window.html");
+      const tab = options?.populate && rows?.[0]?.tabs?.[0];
+      if (focusPageSignal && windowCreates.at(-1)?.url === target && tab?.url === target) {
+        const sender = {id: browser.runtime.id, url: target, frameId: 0, tab};
+        if (focusPageSignal === "subframe") sender.frameId = 1;
+        if (focusPageSignal === "other_tab") sender.tab = {...tab, id: tab.id + 1};
+        if (focusPageSignal === "other_window") sender.tab = {...tab, windowId: tab.windowId + 1};
+        browser.runtime.onMessage.fire("focus_window_loaded", sender, () => {});
+      }
+      return rows;
+    }, get: async () => window(), onFocusChanged, onCreated,
       create: async properties => {
         windowCreates.push(properties);
         if (qualificationThrows) throw Error("reply lost");
@@ -250,6 +262,16 @@ test("front window trace is opt-in, strictly framed, and reports only bounded ch
   const blocked = await frontWindowHarness({grant: false});
   assert.deepEqual(await blocked.request({requestExtras: {trace_front_window: true}}),
     {status: "safari_window_blocked", reason: "permissions_unverified"});
+});
+
+test("an exact packaged URL without a matching top-level load is not a candidate", async () => {
+  for (const focusPageSignal of [false, "subframe", "other_tab", "other_window"]) {
+    const browser = await frontWindowHarness({focusPageSignal});
+    assert.deepEqual(await browser.request({requestExtras: {trace_front_window: true}}),
+      {status: "safari_window_unconfirmed", trace_stage: "page_load_unconfirmed"});
+    assert.equal(browser.windowCreates.length, 1);
+    assert.deepEqual(browser.updates, []);
+  }
 });
 
 test("front window only settles a missing URL on the same tab within the bounded read budget", async () => {

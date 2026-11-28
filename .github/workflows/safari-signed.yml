@@ -68,6 +68,7 @@ jobs:
           cmp extension/shared/read-page.js "$appex/Contents/Resources/read-page.js"
           cmp safari-background/Web/background.js "$appex/Contents/Resources/background.js"
           cmp safari-background/Web/focus-window.html "$appex/Contents/Resources/focus-window.html"
+          cmp safari-background/Web/focus-window.js "$appex/Contents/Resources/focus-window.js"
           "$app/Contents/MacOS/AgentBrowserSafari" verify-gate
           ditto -c -k --sequesterRsrc --keepParent "$app" "$RUNNER_TEMP/AgentBrowserSafari.zip"
       - uses: actions/upload-artifact@v4

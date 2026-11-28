@@ -89,7 +89,7 @@ final class SafariWebExtensionHandler: NSObject, NSExtensionRequestHandling {
               let id = IPC.id(message["id"]) else { throw IPCError("invalid_request") }
         try IPC.access(root) { state, update in
             guard var lease = state.lease, lease.frontGate == .ready, state.presence?.sender == sender,
-                  state.presence?.frontWindowVersion == 2,
+                  state.presence?.frontWindowVersion == 3,
                   lease.accepts(sender, id: id, now: IPC.now) else { throw IPCError("result_rejected") }
             lease.frontGate = .checking
             state.lease = lease
