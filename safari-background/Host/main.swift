@@ -237,7 +237,7 @@ func runFrontWindow(id: String, profile: UUID, browser: NSRunningApplication?, e
     let events = FrontWindowEvents()
     let center = workspace.notificationCenter
     let activation = center.addObserver(forName: NSWorkspace.didActivateApplicationNotification, object: nil, queue: nil) { note in
-        events.recordActivation(IPC.RunningProcess(note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication))
+        events.recordActivation(RunningProcess(note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication))
     }
     let consoleObservers = [NSWorkspace.sessionDidResignActiveNotification, NSWorkspace.sessionDidBecomeActiveNotification].map { name in
         center.addObserver(forName: name, object: nil, queue: nil) { _ in events.markConsoleChange() }
