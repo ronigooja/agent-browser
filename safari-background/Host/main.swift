@@ -3,6 +3,7 @@ import ApplicationServices
 import CoreGraphics
 import Darwin
 import Foundation
+import SafariServices
 import Security
 import SystemConfiguration
 
@@ -18,9 +19,7 @@ func run(_ request: [String: Any], id: String) throws -> [String: Any] {
     let traceFront = frontWindow && (request["trace_front_window"] as? Bool == true)
     var fields: Set<String> = ["v", "id", "operation", "payload", "expires"]
     if traceFront { fields.insert("trace_front_window") }
-    if !diagnostic { fields.insert("profile") }
-    let profile = (request["profile"] as? String).flatMap(UUID.init(uuidString:))
-    guard Set(request.keys) == fields, diagnostic || profile != nil,
+    guard Set(request.keys) == fields,
           !(qualification || diagnostic || frontWindow) || payload.isEmpty else { return response("invalid_request") }
     let now = IPC.now
     if frontWindow && expires <= now { return IPC.FrontWindowBlock.leaseExpired.response(id: id) }
@@ -33,7 +32,12 @@ func run(_ request: [String: Any], id: String) throws -> [String: Any] {
     let browser = running.flatMap { !$0.isTerminated && $0.isFinishedLaunching ? $0 : nil }
     // Native-only observation: no app group lookup, files, heartbeat, arm or lease.
     if diagnostic { return diagnoseQualification(id: id, browser: browser, expires: expires, deadline: deadline) }
-    guard let profile else { return response("invalid_request") }
+    let binding: (Int32, URL, IPC.Selection)
+    do { binding = try IPC.lockedSelection() }
+    catch let error as IPCError where error.status == "busy" { return response("busy") }
+    catch { return response("binding_unavailable") }
+    defer { close(binding.0) }
+    guard let profile = binding.2.profile else { return response("profile_required") }
     if frontWindow { return runFrontWindow(id: id, profile: profile, browser: browser, expires: expires, deadline: deadline, trace: traceFront) }
     let kind = payload["kind"] as? String ?? ""
     let mutation = qualification || operation == "open" || operation == "close" || operation == "tab" || operation == "front_open" ||
@@ -116,7 +120,6 @@ func run(_ request: [String: Any], id: String) throws -> [String: Any] {
     }
 
     var browserRequest = request
-    browserRequest.removeValue(forKey: "profile")
     let bytes = try IPC.json(browserRequest)
     var published = false
     var prepared = false
@@ -724,9 +727,103 @@ func verifyGate() -> Bool {
         unbound.accepts(wrongInstance, id: id, now: 100)
 }
 
+final class SetupWindow: NSObject, NSApplicationDelegate {
+    private let status = NSTextField(wrappingLabelWithString: "Checking connection…")
+    private let feedback = NSTextField(wrappingLabelWithString: "")
+    private var window: NSWindow?
+    private var timer: Timer?
+
+    func applicationDidFinishLaunching(_ notification: Notification) {
+        let title = NSTextField(labelWithString: "Agent Browser for Safari")
+        title.font = .systemFont(ofSize: 24, weight: .semibold)
+        status.font = .systemFont(ofSize: 15, weight: .semibold)
+        let help = NSTextField(wrappingLabelWithString:
+            "Enable Agent Browser in the Safari profile you want to use. Then open a regular website, click the Agent Browser toolbar button, and follow its prompts to connect this profile. Leave Private Browsing access off.")
+        let settings = NSButton(title: "Open Safari Extension Settings", target: self, action: #selector(openSettings))
+        settings.bezelStyle = .rounded
+        feedback.textColor = .secondaryLabelColor
+        let content = NSView()
+        let stack = NSStackView(views: [title, status, help, settings, feedback])
+        stack.orientation = .vertical
+        stack.alignment = .leading
+        stack.spacing = 14
+        stack.translatesAutoresizingMaskIntoConstraints = false
+        content.addSubview(stack)
+        NSLayoutConstraint.activate([
+            stack.leadingAnchor.constraint(equalTo: content.leadingAnchor, constant: 26),
+            stack.trailingAnchor.constraint(equalTo: content.trailingAnchor, constant: -26),
+            stack.topAnchor.constraint(equalTo: content.topAnchor, constant: 24),
+            stack.bottomAnchor.constraint(lessThanOrEqualTo: content.bottomAnchor, constant: -20),
+            help.widthAnchor.constraint(equalTo: stack.widthAnchor),
+            status.widthAnchor.constraint(equalTo: stack.widthAnchor),
+            feedback.widthAnchor.constraint(equalTo: stack.widthAnchor),
+        ])
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 460, height: 275),
+                              styleMask: [.titled, .closable, .miniaturizable], backing: .buffered, defer: false)
+        window.title = "Safari Setup"
+        window.contentView = content
+        window.center()
+        window.makeKeyAndOrderFront(nil)
+        self.window = window
+        refresh()
+        timer = Timer.scheduledTimer(timeInterval: 1, target: self, selector: #selector(refresh), userInfo: nil, repeats: true)
+    }
+
+    func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { true }
+
+    @objc private func refresh() {
+        do {
+            let (fd, _, selection) = try IPC.lockedSelection()
+            defer { close(fd) }
+            guard let profile = selection.profile else { status.stringValue = "Not connected"; return }
+            let now = IPC.now
+            let root = try IPC.root(profile)
+            let live = try IPC.access(root) { state, _ in
+                state.presence.map { $0.sender.profile == profile && $0.isReady(at: now) } ?? false
+            }
+            let safari = NSRunningApplication.runningApplications(withBundleIdentifier: "com.apple.Safari")
+            let running = safari.count == 1 && safari[0].isFinishedLaunching && !safari[0].isTerminated
+            status.stringValue = live && running ? "Connected — ready to use" : "Profile selected — waiting for Safari"
+        } catch let error as IPCError where error.status == "busy" { /* Keep the current status during a lock. */ }
+        catch { status.stringValue = "Cannot verify the connection" }
+    }
+
+    @objc private func openSettings() {
+        feedback.stringValue = ""
+        SFSafariApplication.showPreferencesForExtension(withIdentifier: "com.ronigooja.agentbrowser.safaribackground.extension") { [weak self] error in
+            guard error != nil else { return }
+            DispatchQueue.main.async { [weak self] in
+                self?.feedback.stringValue = "Open Safari → Settings → Extensions and select Agent Browser."
+            }
+        }
+    }
+}
+
+func verifySelection() -> Bool {
+    let first = UUID(), second = UUID()
+    var state = IPC.Selection()
+    guard state.apply("selection_status", profile: first, expected: nil) == "identified",
+          state.apply("selection_connect", profile: first, expected: nil) == "selected",
+          let revision = state.revision,
+          state.apply("selection_connect", profile: second, expected: nil) == "replacement_required",
+          state.apply("selection_clear", profile: second, expected: nil) == "disabled", state.profile == first,
+          state.apply("selection_replace", profile: second, expected: UUID()) == "stale_selection", state.profile == first,
+          state.apply("selection_replace", profile: second, expected: revision) == "selected", state.profile == second,
+          state.apply("selection_replace", profile: first, expected: revision) == "stale_selection",
+          state.apply("selection_clear", profile: second, expected: nil) == "disabled" else { return false }
+    return state.profile == nil
+}
+
 let args = Array(CommandLine.arguments.dropFirst()).filter { !$0.hasPrefix("-psn_") }
-if args.isEmpty { exit(0) } // App registration only; no Safari launch or dispatch.
-if args == ["verify-gate"] { exit(verifyGate() ? 0 : 2) }
+if args.isEmpty {
+    let app = NSApplication.shared
+    let delegate = SetupWindow()
+    app.setActivationPolicy(.regular)
+    app.delegate = delegate
+    withExtendedLifetime(delegate) { app.run() }
+    exit(0)
+}
+if args == ["verify-gate"] { exit(verifyGate() && verifySelection() ? 0 : 2) }
 guard args == ["ipc"] else { exit(2) }
 var id = ""
 var result: [String: Any]

@@ -103,7 +103,7 @@ class Setup:
             reason = reply.get("reason")
             if isinstance(reason, str) and reason in QUALIFICATION_BLOCKERS:
                 return result(status, "safari", QUALIFICATION_BLOCKERS[reason] + " No test window request was sent.", reason=reason, dispatched=False)
-        if status in ("extension_disconnected", "extension_required", "permission_required", "profile_required"):
+        if status in ("extension_disconnected", "extension_required", "permission_required", "profile_required", "binding_unavailable", "busy"):
             return blocker("safari", reply)
         dispatched = True if reply.get("dispatched") is True else None
         message = ("Safari received a window creation request, but its outcome could not be verified."
@@ -117,7 +117,7 @@ class Setup:
             return result(status, "safari", "Native preflight passed for this snapshot only. Extension readiness and approval were not checked. No window was opened and no arm was consumed.", dispatched=False)
         if status == "qualification_blocked" and isinstance(reason, str) and reason in QUALIFICATION_DIAGNOSTIC_BLOCKERS:
             return result(status, "safari", QUALIFICATION_DIAGNOSTIC_BLOCKERS[reason], reason=reason, dispatched=False)
-        if status in ("extension_disconnected", "extension_required", "permission_required", "profile_required"):
+        if status in ("extension_disconnected", "extension_required", "permission_required", "profile_required", "binding_unavailable", "busy"):
             return blocker("safari", reply)
         return result("diagnostic_unavailable", "safari", "No verified native preflight result was returned.", dispatched=False)
 
@@ -135,7 +135,7 @@ class Setup:
             reason = reply.get("reason")
             if isinstance(reason, str) and reason in FRONT_WINDOW_BLOCKERS:
                 return result(status, "safari", FRONT_WINDOW_BLOCKERS[reason] + " No window creation request was sent.", reason=reason, dispatched=False)
-        if status in ("extension_disconnected", "extension_required", "permission_required", "profile_required"):
+        if status in ("extension_disconnected", "extension_required", "permission_required", "profile_required", "binding_unavailable", "busy"):
             return blocker("safari", reply)
         return result("safari_window_unconfirmed", "safari", "Could not verify the window outcome. Inspect Safari; no retry was sent.")
 
@@ -144,7 +144,7 @@ class Setup:
             return result("consent_required", browser, "Ask before uninstalling Agent Browser. Identify the intended browser profile first.")
         if browser == "safari":
             return result("manual_uninstall_required", browser,
-                          "In Safari > Settings > Extensions, select Agent Browser and click Uninstall. Check every named profile where it was enabled. If the default companion remains, confirm removal and approve cleanup_uninstall. No local files or settings were changed.")
+                          "To clear the saved profile, choose Disconnect in the Agent Browser toolbar popup before uninstalling. In Safari > Settings > Extensions, select Agent Browser and click Uninstall. Follow Safari’s Finder prompt if it asks to remove the companion app, then verify removal in every affected profile. If the default companion remains, confirm removal and approve cleanup_uninstall. No local files or settings were changed.")
         reply = self.service.request(browser, "uninstall")
         status = reply["status"]
         if status in ("ok", "uninstall_requested", "uninstall_unverified", "uninstall_unconfirmed", "action_unconfirmed", "timeout", "browser_error"):
@@ -165,6 +165,8 @@ class Setup:
         # This is a veto, not evidence of removal. Status can show a connected
         # extension even when permission/profile gates refuse ordinary reads.
         offline = {"extension_disconnected", "extension_pending", "extension_required"}
+        if browser == "safari":
+            offline.add("profile_required")
         if reply["status"] not in offline or reply.get("update_required") is True:
             return result("cleanup_refused", browser, "The current browser connection state does not permit cleanup. No files were moved.")
         outcome = cleanup_installation(browser)
@@ -198,13 +200,14 @@ class Setup:
                           next_action="check")
         if browser == "safari" and reply.get("update_required") is True:
             return dict(blocker(browser, reply), next_action="check")
-        if browser == "safari" and state in ("extension_required", "extension_pending", "extension_disconnected", "permission_required", "profile_required"):
-            return result(state, browser, "Use the production Safari extension, not the development probe.",
-                          instructions=("Open the signed AgentBrowserSafari app once. In Safari > Settings > Extensions, enable Agent Browser "
-                                        "in the intended named profile only and leave private access off. In Safari settings, grant all HTTP(S) access once. "
-                                        "Enable background requests in the Agent Browser Safari Setup popup. Set AGENT_BROWSER_SAFARI_PROFILE in the MCP environment to the UUID shown there. "
-                                        "Then use setup_extension with action=check. No per-site permission or automatic install is offered."),
-                          next_action="check")
+        if browser == "safari":
+            if state == "extension_required":
+                instructions = "Open the signed AgentBrowserSafari app and choose Open Safari Extension Settings. Enable Agent Browser only in the intended named Safari profile and leave Private Browsing access off. On a regular website in that profile, use the Agent Browser toolbar popup to connect."
+            elif state in ("profile_required", "permission_required", "extension_pending", "extension_disconnected", "timeout", "private_access_enabled_or_unverified"):
+                instructions = "In the intended named Safari profile open a regular website, not the Start Page, then click the Agent Browser toolbar button. Follow the popup guidance and check the connection again when it shows Connected. Do not reinstall for a temporary disconnection."
+            else:
+                return dict(blocker(browser, reply), next_action="check")
+            return result(state, browser, "Use the signed production companion.", instructions=instructions, next_action="check")
         if browser == "chrome" and self.staged_update and state in ("extension_pending", "extension_disconnected"):
             return self.pending(self.service.backends[browser], self.staged_update, update=True)
         if state == "extension_pending":

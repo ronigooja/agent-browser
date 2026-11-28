@@ -7,11 +7,10 @@ from pathlib import Path
 import secrets
 import subprocess
 import time
-from uuid import UUID
 
 
 LIMIT = 65536
-VERSION = 3
+VERSION = 4
 MAX_TIMEOUT = 300
 OPERATIONS = {"status", "find", "open", "read", "close", "list", "page", "tab", "front_open", "capture", "capture_chunk",
               "qualify_window", "qualify_window_diagnose", "front_open_restore"}
@@ -38,11 +37,11 @@ def uninstall_plan():
     return {
         "status": "manual_removal_required",
         "instructions": (
+            "To clear the saved profile, choose Disconnect in the toolbar popup before uninstalling. "
             "In Safari > Settings > Extensions, select Agent Browser and click Uninstall. "
             "If Safari says the extension is part of AgentBrowserSafari, follow its Finder prompt to move the signed companion app to Trash. "
             "Return to Safari and verify Agent Browser is absent from every named profile where it was enabled. "
-            "After removal, clear AGENT_BROWSER_SAFARI_PROFILE "
-            "and any AGENT_BROWSER_SAFARI_BINARY override from your MCP configuration. "
+            "After removal, clear any obsolete AGENT_BROWSER_SAFARI_BINARY override from your MCP configuration. "
             "A disconnected response does not verify removal. No files or Safari settings were changed."
         ),
     }
@@ -65,11 +64,6 @@ def request(operation, payload, timeout, *, trace_front_window=False):
     frame = {}
     if trace_front_window:
         frame["trace_front_window"] = True
-    if not diagnostic:
-        try:
-            frame["profile"] = str(UUID(os.environ.get("AGENT_BROWSER_SAFARI_PROFILE", "")))
-        except ValueError:
-            return {"status": "profile_required"}
     binary = Path(os.environ.get("AGENT_BROWSER_SAFARI_BINARY", str(DEFAULT_BINARY))).expanduser()
     if not binary.is_absolute():
         return {"status": "extension_required"}
@@ -97,11 +91,13 @@ def request(operation, payload, timeout, *, trace_front_window=False):
             reply.get("id") != message_id or not isinstance(reply.get("status"), str)
         ):
             raise ValueError
-        if (reply["v"], reply["status"]) in ((1, "invalid_request"), (2, "protocol_mismatch")):
-            # Known old hosts reject a v3 request before they can publish a lease.
+        if (reply["v"], reply["status"]) in ((1, "invalid_request"), (2, "protocol_mismatch"), (3, "protocol_mismatch")):
+            # Known old hosts reject the request before publishing a lease.
             return {"status": "disconnected", "update_required": True}
         if reply["v"] != VERSION:
             raise ValueError
+        if set(reply) == {"v", "id", "status"} and reply["status"] in ("profile_required", "busy", "binding_unavailable"):
+            return {"status": reply["status"]}
         if front_window:
             status = reply["status"]
             if (set(reply) == {"v", "id", "status", "focus", "verification_required"}

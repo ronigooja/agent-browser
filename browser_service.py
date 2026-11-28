@@ -19,7 +19,8 @@ BLOCKERS = {
     "extension_ambiguous": "More than one browser extension context is connected. Ask the user to identify the intended context; do not read or open a page.",
     "permission_required": "Ask the user to enable website access for all sites once in the browser's extension settings, then check the connection. Do not request a per-site grant.",
     "background_unavailable": "The browser has no verified way to open this page in the background. No foreground fallback was attempted.",
-    "profile_required": "Select the intended named Safari profile in the Agent Browser setup popup and configure the displayed profile UUID in the MCP process environment.",
+    "profile_required": "Open the Agent Browser toolbar popup on a regular website in the intended named Safari profile and choose Connect this profile.",
+    "binding_unavailable": "Open the signed AgentBrowserSafari app to check the connection. No browser operation was sent.",
     "private_access_enabled_or_unverified": "Disable the Safari extension's access to Private Browsing and check again. No page was accessed.",
     "busy": "Another request is already using this browser context. No new operation was sent.",
     "read_unavailable": "The browser could not verify or access the selected document. No page content was returned.",
@@ -56,6 +57,8 @@ def blocker(browser, reply):
         return result(status, browser, "The Chrome extension needs an update. Use setup_extension to check and obtain explicit approval before staging the update, then have the user reload the extension.", update_required=True)
     if browser == "safari" and status == "extension_disconnected" and reply.get("update_required") is True:
         return result(status, browser, "The Safari companion and extension need an update. Replace them with the matching signed production bundle manually, then check the connection.", update_required=True)
+    if browser == "safari" and status == "permission_required":
+        return result(status, browser, "Open the Agent Browser toolbar popup on a regular website in the connected Safari profile. Follow its website-access guidance, then check the connection. Do not request per-site grants.")
     return result(status, browser, BLOCKERS[status], **fields)
 
 

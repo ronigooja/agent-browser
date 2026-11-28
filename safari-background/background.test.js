@@ -9,13 +9,14 @@ const {test} = require("node:test");
 
 const url = "https://example.com/";
 const documentId = randomUUID();
+const binding = randomUUID();
 const listener = {addListener() {}};
 const existing = {id: 1, windowId: 7, incognito: false, active: true, url};
 const viewportCrop = {x: 0, y: 0, width: 800, height: 600, viewport_width: 800, viewport_height: 600};
 
 async function harness({windows = [], grant = true, privateAccess = false, ignoreDocumentTarget = false,
   getAll, nativeMessage, checkPrivate, pageResult, captureImage, operationChangedDocument = false,
-  captureEvent, redirect, qualificationEvent, qualificationThrows = false, checkGrant, focusPageSignal = "valid"} = {}) {
+  captureEvent, redirect, qualificationEvent, qualificationThrows = false, checkGrant, focusPageSignal = "valid", initiallySelected = true} = {}) {
   let scripts = 0, creates = 0, closes = 0, focuses = 0, captures = 0;
   const windowCreates = [];
   let frameId = documentId;
@@ -28,10 +29,15 @@ async function harness({windows = [], grant = true, privateAccess = false, ignor
   const window = () => windows[0];
   const browser = {
     runtime: {id: "extension", getURL: name => `safari-extension://test/${name}`, onMessage: events(),
-      sendNativeMessage: (_app, message) => nativeMessage(message)},
+      sendNativeMessage: async (_app, message) => {
+        const reply = await nativeMessage?.(message);
+        if (message.phase === "pull" && reply?.status === "claimed") return {revision: binding, ...reply};
+        return reply ?? (message.phase === "identify" ? {status: "identified", profile} :
+          message.phase === "selection_clear" ? {status: "disabled"} : undefined);
+      }},
     extension: {inIncognitoContext: false, isAllowedIncognitoAccess: checkPrivate || (async () => privateAccess)},
     permissions: {contains: checkGrant || (async () => grant)},
-    storage: {local: {get: async () => ({enabledProfile: profile}), remove: async () => {}}},
+    storage: {local: {get: async () => ({enabledProfile: initiallySelected ? profile : undefined}), set: async () => {}, remove: async () => {}}},
     tabs: {onRemoved, onActivated, onUpdated, onReplaced, onDetached, onAttached,
       get: async id => window()?.tabs.find(tab => tab.id === id),
       create: async ({url: target, active}) => {
@@ -120,7 +126,7 @@ async function harness({windows = [], grant = true, privateAccess = false, ignor
   return {call: (operation, payload) => execute({operation, payload, expires: now + 10000}),
     poll: () => vm.runInContext("poll(enabledProfile)", context),
     fireFocus: id => onFocusChanged.fire(id),
-    bound: (result, operation) => vm.runInContext("bound", context)({v: 3, id: "a".repeat(32), ...result}, operation),
+    bound: (result, operation) => vm.runInContext("bound", context)({v: 4, id: "a".repeat(32), ...result}, operation),
     nextPollDelay: () => { vm.runInContext("timer = undefined; schedule()", context); return delays.at(-1); },
     advance: ms => { now += ms; },
     changeProfile: () => vm.runInContext("configure(crypto.randomUUID())", context),
@@ -132,6 +138,37 @@ async function harness({windows = [], grant = true, privateAccess = false, ignor
 }
 
 const windowWithTab = () => [{id: 7, type: "normal", incognito: false, focused: true, tabs: [{...existing}]}];
+
+test("setup waits for native readiness and never changes a profile without an explicit popup message", async () => {
+  let selected = false, live = false, browser;
+  const messages = [];
+  browser = await harness({initiallySelected: false, nativeMessage: async message => {
+    messages.push(message);
+    if (message.phase === "selection_status") return {status: live ? "enabled" : selected ? "connecting" : "identified"};
+    if (message.phase === "selection_connect") { selected = true; return {status: "connecting"}; }
+    if (message.phase === "pull") { live = message.setupReady === true; return {status: "empty", revision: binding}; }
+  }});
+  assert.equal((await browser.popup("identify")).status, "identified");
+  assert.equal(await browser.popup("enable", {id: "extension", url: "https://example.com/"}), null);
+  assert.equal(await browser.popup({command: "replace", revision: binding, profile: browser.profile}), null);
+  assert.equal(selected, false);
+  assert.equal((await browser.popup("enable")).status, "connecting");
+  assert.equal((await browser.popup("identify")).status, "connecting");
+  await browser.poll();
+  assert.equal((await browser.popup("identify")).status, "enabled");
+  const connect = messages.find(message => message.phase === "selection_connect");
+  assert.deepEqual(Object.keys(connect).sort(), ["instance", "phase", "v"]);
+});
+
+test("setup keeps permission failures distinct and does not connect without Safari's grant", async () => {
+  for (const [options, status] of [[{grant: false}, "site_access_required"],
+    [{privateAccess: true}, "private_access_enabled"], [{checkPrivate: async () => undefined}, "private_access_unavailable"]]) {
+    const messages = [];
+    const browser = await harness({...options, initiallySelected: false, nativeMessage: async message => { messages.push(message); }});
+    assert.equal((await browser.popup("enable")).status, status);
+    assert.deepEqual(messages.map(message => message.phase), ["identify"]);
+  }
+});
 
 async function qualificationHarness(options) {
   const arm = randomUUID();
@@ -151,13 +188,13 @@ async function qualificationHarness(options) {
     instance = browser.instance, expires = Date.now() + 200000, grantExtras, requestExtras} = {}) => {
     result = undefined;
     next = {status: "claimed", profile, instance, arm: token, ...grantExtras,
-      request: {v: 3, id: "c".repeat(32), operation: "qualify_window", payload, expires, ...requestExtras}};
+      request: {v: 4, id: "c".repeat(32), operation: "qualify_window", payload, expires, ...requestExtras}};
     await browser.poll();
     return result && JSON.parse(JSON.stringify(result));
   }};
 }
 
-const qualificationReply = (status, reason) => ({v: 3, id: "c".repeat(32), status, ...(reason ? {reason} : {})});
+const qualificationReply = (status, reason) => ({v: 4, id: "c".repeat(32), status, ...(reason ? {reason} : {})});
 const qualificationBlock = reason => qualificationReply("qualification_blocked", reason);
 
 async function frontWindowHarness(options = {}) {
@@ -166,7 +203,7 @@ async function frontWindowHarness(options = {}) {
   const browser = await harness({...options, nativeMessage: async message => {
     if (message.phase === "pull") { const grant = next; next = undefined; return grant; }
     if (message.phase === "check_front_window") {
-      assert.deepEqual(JSON.parse(JSON.stringify(message)), {v: 3, phase: "check_front_window", instance: browser.instance,
+      assert.deepEqual(JSON.parse(JSON.stringify(message)), {v: 4, phase: "check_front_window", instance: browser.instance,
         selectedProfile: browser.profile, id});
       authorizations++;
       return options.authorize ? options.authorize(browser) : {status: "front_window_authorized", expires: Date.now() + 250};
@@ -177,11 +214,11 @@ async function frontWindowHarness(options = {}) {
     instance = browser.instance, expires = Date.now() + 4000, extras, requestExtras} = {}) => {
     result = undefined;
     next = {status: "claimed", profile, instance, ...extras,
-      request: {v: 3, id, operation: "front_open_restore", payload, expires, ...requestExtras}};
+      request: {v: 4, id, operation: "front_open_restore", payload, expires, ...requestExtras}};
     await browser.poll();
     if (!result) return undefined;
     assert.equal(result.id, id);
-    assert.equal(result.v, 3);
+    assert.equal(result.v, 4);
     const {v, id: _id, ...reply} = result;
     return reply;
   }};
@@ -445,7 +482,7 @@ test("rejects grants routed to another profile or instance", async () => {
     messages.push(message);
     return supplied;
   }});
-  const request = {v: 3, id: "a".repeat(32), operation: "find", payload: {url}, expires: Date.now() + 10000};
+  const request = {v: 4, id: "a".repeat(32), operation: "find", payload: {url}, expires: Date.now() + 10000};
   for (const [profile, instance] of [[randomUUID(), browser.instance], [browser.profile, randomUUID()]]) {
     supplied = {status: "claimed", profile, instance, request};
     await browser.poll();
@@ -679,7 +716,7 @@ test("disable during a claimed operation suppresses the result data", async () =
   browser = await harness({getAll: async () => { entered(); return blocked; }, nativeMessage: async message => {
     messages.push(message);
     if (message.phase === "pull") return {status: "claimed", profile: browser.profile, instance: browser.instance,
-      request: {v: 3, id: "b".repeat(32), operation: "find", payload: {url}, expires: Date.now() + 10000}};
+      request: {v: 4, id: "b".repeat(32), operation: "find", payload: {url}, expires: Date.now() + 10000}};
   }});
   const pending = browser.poll();
   await started;

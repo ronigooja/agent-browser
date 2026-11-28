@@ -1,13 +1,45 @@
 <!doctype html>
 <html lang="en">
+<head>
 <meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Agent Browser Safari Setup</title>
-<p>Use this only in your intended named Safari profile, with private access disabled.</p>
-<p>In Safari’s extension settings, allow website access for all sites once. Then enable background requests here.</p>
-<button id="enable" type="button" disabled>Enable background requests</button>
-<button id="disable" type="button">Disable background requests</button>
-<p>Experimental: authorize one separate caller attempt to open a fixed example.com fixture after closing all Safari windows without quitting. It may change focus or use a different profile; check placement yourself.</p>
+<style>
+[hidden] { display: none !important; }
+:root { color-scheme: light dark; }
+body { box-sizing: border-box; font: 14px/1.45 -apple-system, system-ui, sans-serif; width: 340px; max-width: 100vw; margin: 0; padding: 18px; color: CanvasText; background: Canvas; }
+h1 { font-size: 18px; margin: 0 0 12px; }
+button { font: inherit; min-height: 32px; padding: 4px 10px; }
+#state { font-size: 15px; font-weight: 600; margin: 0 0 4px; }
+#detail { margin: 0 0 12px; }
+.actions { display: flex; flex-wrap: wrap; gap: 8px; margin: 16px 0; }
+details { margin-top: 24px; border-top: 1px solid rgba(128, 128, 128, 0.4); padding-top: 12px; }
+summary { cursor: pointer; }
+</style>
+</head>
+<body>
+<h1>Agent Browser</h1>
+<div role="status" aria-live="polite" aria-atomic="true">
+<p id="state">Checking this Safari profile…</p>
+<p id="detail"></p>
+</div>
+
+<div class="actions">
+<button id="grant" type="button" hidden>Request website access</button>
+<button id="enable" type="button" hidden>Connect this profile</button>
+<button id="check" type="button">Check again</button>
+<button id="replace" type="button" hidden>Replace connected profile…</button>
+<button id="confirmReplace" type="button" hidden>Confirm replacement</button>
+<button id="cancelReplace" type="button" hidden>Cancel</button>
+<button id="disable" type="button" hidden>Disconnect</button>
+</div>
+
+<details>
+<summary>Advanced: zero-window qualification</summary>
+<p>Experimental. Arm one attempt, then close all Safari windows without quitting Safari. Within 120 seconds, a separate caller attempts to open a fixed example.com test page. Safari may change focus or use a different profile, so check window placement yourself.</p>
 <button id="arm" type="button" disabled>Arm one zero-window qualification (120 seconds)</button>
-<pre id="state" role="status">Checking Safari identity…</pre>
+</details>
+
 <script src="setup.js"></script>
+</body>
 </html>

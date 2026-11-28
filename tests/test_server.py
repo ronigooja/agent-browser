@@ -303,11 +303,15 @@ class ServerTest(unittest.TestCase):
         with patch("browser_setup.cleanup_installation", return_value={"moved": [], "errors": []}) as cleanup:
             self.assertEqual(request(approved=True)["status"], "consent_required")
             self.assertEqual(self.safari.calls, [])
-            for status in ("ok", "site_access_required", "private_access_enabled_or_unverified", "profile_required", "timeout"):
+            for status in ("ok", "site_access_required", "private_access_enabled_or_unverified", "timeout"):
                 self.safari.state = status
                 self.assertEqual(request(approved=True, removal_confirmed=True)["status"], "cleanup_refused")
             cleanup.assert_not_called()
             self.safari.state = "disconnected"
+            self.assertEqual(request(approved=True, removal_confirmed=True)["status"], "cleanup_complete")
+            cleanup.assert_called_once_with("safari")
+            cleanup.reset_mock()
+            self.safari.state = "profile_required"
             self.assertEqual(request(approved=True, removal_confirmed=True)["status"], "cleanup_complete")
             cleanup.assert_called_once_with("safari")
 
@@ -446,8 +450,8 @@ class ServerTest(unittest.TestCase):
         self.assertEqual(output["reason"], "safari_production_host_unavailable")
         self.safari.state = "permission_required"
         output = self.setup("check", browser="safari")
-        self.assertIn("grant all HTTP(S) access once", output["instructions"])
-        self.assertIn("AGENT_BROWSER_SAFARI_PROFILE", output["instructions"])
+        self.assertIn("regular website, not the Start Page", output["instructions"])
+        self.assertNotIn("AGENT_BROWSER_SAFARI_PROFILE", output["instructions"])
         self.assertEqual(self.safari.install_calls, [])
 
     def test_chrome_setup_adapter_stages_without_launching_and_does_not_pollute_stdout(self):

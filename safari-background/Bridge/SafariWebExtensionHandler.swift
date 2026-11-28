@@ -8,12 +8,25 @@ final class SafariWebExtensionHandler: NSObject, NSExtensionRequestHandling {
         do {
             guard let profileValue = details?[SFExtensionProfileKey] else { throw IPCError("safari_profile_missing") }
             guard let profile = profileValue as? UUID else { throw IPCError("safari_profile_not_uuid") }
-            guard let message = details?[SFExtensionMessageKey] as? [String: Any], IPC.integer(message["v"]) == IPC.version,
+            guard let message = details?[SFExtensionMessageKey] as? [String: Any],
                   let nonce = message["instance"] as? String, let instance = UUID(uuidString: nonce),
                   let phase = message["phase"] as? String else { throw IPCError("invalid_request") }
+            guard IPC.integer(message["v"]) == IPC.version else { throw IPCError("protocol_mismatch") }
             let sender = IPC.Binding(profile: profile, instance: instance)
             if phase == "identify" {
                 response = ["status": "identified", "profile": profile.uuidString]
+            } else if ["selection_status", "selection_connect", "selection_replace", "selection_clear"].contains(phase) {
+                var keys: Set<String> = ["v", "phase", "instance"]
+                var expected: UUID?
+                if phase == "selection_replace" {
+                    keys.insert("revision")
+                    expected = (message["revision"] as? String).flatMap(UUID.init(uuidString:))
+                    guard expected != nil else { throw IPCError("invalid_request") }
+                }
+                guard Set(message.keys) == keys else { throw IPCError("invalid_request") }
+                do { response = try IPC.selection(phase, sender: sender, expected: expected) }
+                catch let error as IPCError where error.status == "busy" { throw IPCError("selection_busy") }
+                catch { throw IPCError("binding_unavailable") }
             } else {
                 response = try exchange(phase, message: message, sender: sender)
             }
@@ -31,6 +44,9 @@ final class SafariWebExtensionHandler: NSObject, NSExtensionRequestHandling {
         guard ["pull", "result", "arm_qualification", "check_front_window"].contains(phase) else { throw IPCError("invalid_request") }
         guard let selected = (message["selectedProfile"] as? String).flatMap(UUID.init(uuidString:)),
               selected == sender.profile else { throw IPCError("wrong_profile") }
+        let (selectionLock, _, selection) = try IPC.lockedSelection()
+        defer { close(selectionLock) }
+        guard selection.profile == sender.profile, let revision = selection.revision else { throw IPCError("wrong_profile") }
         let root = try IPC.root(sender.profile)
         if phase == "check_front_window" { return try checkFrontWindow(message, root: root, sender: sender) }
         return try IPC.access(root) { state, update in
@@ -51,12 +67,15 @@ final class SafariWebExtensionHandler: NSObject, NSExtensionRequestHandling {
                 if let lease = state.lease, lease.qualificationArmID == nil, lease.frontGate == nil, lease.expires <= now { state.lease = nil; update = true }
                 if let arm = state.qualificationArm, arm.expires <= now { state.qualificationArm = nil; update = true }
                 // Only the browser-verified profile chooses a directory. No message can select a profile.
-                state.presence = IPC.Presence(sender: sender, received: now, frontWindowVersion: IPC.integer(message["frontWindow"]))
+                state.presence = IPC.Presence(sender: sender, received: now, frontWindowVersion: IPC.integer(message["frontWindow"]),
+                                              setupReady: message["setupReady"] as? Bool == true)
                 update = true
-                guard var lease = state.lease, lease.take(sender, now: now) else { return ["status": "empty"] }
+                guard var lease = state.lease, lease.take(sender, now: now) else {
+                    return ["status": "empty", "revision": revision.uuidString]
+                }
                 let request = try IPC.object(lease.request)
                 state.lease = lease // Commit before releasing the grant.
-                var grant: [String: Any] = ["status": "claimed", "profile": sender.profile.uuidString,
+                var grant: [String: Any] = ["status": "claimed", "revision": revision.uuidString, "profile": sender.profile.uuidString,
                                             "instance": sender.instance.uuidString, "request": request]
                 if let arm = lease.qualificationArmID { grant["arm"] = arm.uuidString }
                 return grant

@@ -9,27 +9,28 @@ import bridge
 
 class BridgeTest(unittest.TestCase):
     def setUp(self):
-        env = patch.dict(os.environ, {"AGENT_BROWSER_SAFARI_PROFILE": "266a0f53-e756-42d5-8a0a-37931f95a830"})
+        env = patch.dict(os.environ, {"AGENT_BROWSER_SAFARI_PROFILE": "ignored-legacy-setting"})
         env.start()
         self.addCleanup(env.stop)
 
-    def test_new_operations_use_the_v3_envelope(self):
+    def test_host_frame_leaves_profile_selection_to_the_signed_bundle(self):
         payload = {"image_ref": "a" * 32, "offset": 0}
 
         def host(argv, **kwargs):
             self.assertEqual(argv[1:], ["ipc"])
             message = json.loads(kwargs["input"])
-            self.assertEqual(message["v"], 3)
+            self.assertEqual(message["v"], 4)
+            self.assertNotIn("profile", message)
             self.assertEqual(message["operation"], "capture_chunk")
             self.assertEqual(message["payload"], payload)
-            return subprocess.CompletedProcess(argv, 0, json.dumps({"v": 3, "id": message["id"],
+            return subprocess.CompletedProcess(argv, 0, json.dumps({"v": 4, "id": message["id"],
                                                                      "status": "ok", "data": "AAAA", "next_offset": 4}).encode())
 
         with patch.object(bridge.subprocess, "run", side_effect=host):
             self.assertEqual(bridge.request("capture_chunk", payload, 5), {"status": "ok", "data": "AAAA", "next_offset": 4})
 
-    def test_matching_v1_or_v2_rejection_reports_update_without_retry(self):
-        for version, status in ((1, "invalid_request"), (2, "protocol_mismatch")):
+    def test_matching_old_host_rejection_reports_update_without_retry(self):
+        for version, status in ((1, "invalid_request"), (2, "protocol_mismatch"), (3, "protocol_mismatch")):
             def old_host(argv, **kwargs):
                 message = json.loads(kwargs["input"])
                 return subprocess.CompletedProcess(argv, 0, json.dumps({"v": version, "id": message["id"],
@@ -39,6 +40,15 @@ class BridgeTest(unittest.TestCase):
                 self.assertEqual(bridge.request("status", {}, 5),
                                  {"status": "disconnected", "update_required": True})
                 run.assert_called_once()
+
+    def test_pre_dispatch_no_binding_is_not_an_uncertain_write(self):
+        def host(argv, **kwargs):
+            frame = json.loads(kwargs["input"])
+            return subprocess.CompletedProcess(argv, 0, json.dumps({"v": 4, "id": frame["id"], "status": "profile_required"}).encode())
+
+        with patch.dict(os.environ, {}, clear=True), patch.object(bridge.subprocess, "run", side_effect=host):
+            for operation in ("status", "front_open_restore", "qualify_window"):
+                self.assertEqual(bridge.request(operation, {}, 5), {"status": "profile_required"})
 
     def test_qualification_accepts_only_empty_payload_and_returns_no_browser_data(self):
         with patch.object(bridge.subprocess, "run") as run:
@@ -61,7 +71,7 @@ class BridgeTest(unittest.TestCase):
             def host(argv, **kwargs):
                 message = json.loads(kwargs["input"])
                 self.assertEqual((message["operation"], message["payload"]), ("qualify_window", {}))
-                return subprocess.CompletedProcess(argv, 0, json.dumps({"v": 3, "id": message["id"],
+                return subprocess.CompletedProcess(argv, 0, json.dumps({"v": 4, "id": message["id"],
                                                                          "status": status, **extras}).encode())
 
             with self.subTest(status=status, extras=extras), patch.object(bridge.subprocess, "run", side_effect=host) as run:
@@ -89,8 +99,8 @@ class BridgeTest(unittest.TestCase):
             def host(argv, **kwargs):
                 frame = json.loads(kwargs["input"])
                 self.assertEqual(set(frame), {"v", "id", "operation", "payload", "expires"})
-                self.assertEqual((frame["v"], frame["operation"], frame["payload"]), (3, operation, {}))
-                return subprocess.CompletedProcess(argv, 0, json.dumps({"v": 3, "id": frame["id"],
+                self.assertEqual((frame["v"], frame["operation"], frame["payload"]), (4, operation, {}))
+                return subprocess.CompletedProcess(argv, 0, json.dumps({"v": 4, "id": frame["id"],
                                                                          "status": status, **extras}).encode())
 
             with self.subTest(status=status, extras=extras), patch.dict(os.environ, {"AGENT_BROWSER_SAFARI_PROFILE": ""}), \
@@ -133,7 +143,7 @@ class BridgeTest(unittest.TestCase):
                 self.assertEqual((frame["operation"], frame["payload"]), (operation, {}))
                 self.assertNotIn("trace_front_window", frame)
                 self.assertEqual(kwargs["stderr"], subprocess.DEVNULL)
-                return subprocess.CompletedProcess(argv, 0, json.dumps({"v": 3, "id": frame["id"], **reply}).encode())
+                return subprocess.CompletedProcess(argv, 0, json.dumps({"v": 4, "id": frame["id"], **reply}).encode())
 
             with self.subTest(reply=reply), patch.object(bridge.subprocess, "run", side_effect=host) as run:
                 self.assertEqual(bridge.request(operation, {}, 5), expected)
@@ -145,7 +155,7 @@ class BridgeTest(unittest.TestCase):
             self.assertIs(frame["trace_front_window"], True)
             self.assertEqual(frame["payload"], {})
             self.assertIsNone(kwargs["stderr"])
-            reply = {"v": 3, "id": frame["id"], "status": "safari_window_unconfirmed"}
+            reply = {"v": 4, "id": frame["id"], "status": "safari_window_unconfirmed"}
             return subprocess.CompletedProcess(argv, 0, json.dumps(reply).encode())
 
         with patch.object(bridge.subprocess, "run", side_effect=host) as run:

@@ -6,7 +6,7 @@ const origins = ["http://*/*", "https://*/*"];
 const uuid = /^[\da-f]{8}(?:-[\da-f]{4}){3}-[\da-f]{12}$/i;
 const requestID = /^[\da-f]{32}$/;
 const limit = 65536;
-const version = 3;
+const version = 4;
 const qualificationURL = "https://example.com/#agent-browser-zero-window";
 const qualificationLifetime = 120000;
 const imageLimit = 12 * 1024 * 1024;
@@ -26,6 +26,7 @@ const pageWrites = new Set(["click", "scroll", "fill", "select", "press", "submi
 const refs = new Map(), tabs = new Map();
 const interval = 1000;
 let enabledProfile;
+let bindingRevision;
 let observeFocusPageLoad;
 let timer;
 let polling = false;
@@ -92,10 +93,25 @@ async function setupStatus() {
 
 async function permissionsStatus() {
   // Manifest incognito:not_allowed is not supported in Safari. Demand a positive runtime answer.
-  if (browser.extension?.inIncognitoContext !== false ||
-      await browser.extension?.isAllowedIncognitoAccess?.() !== false) return "private_access_enabled_or_unverified";
-  if (await browser.permissions?.contains?.({origins}) !== true) return "site_access_required";
-  return "ok";
+  const privateStatus = await privateAccessStatus();
+  if (privateStatus !== "ok") return "private_access_enabled_or_unverified";
+  return siteAccessStatus();
+}
+
+async function privateAccessStatus() {
+  if (browser.extension?.inIncognitoContext === true) return "private_access_enabled";
+  if (browser.extension?.inIncognitoContext !== false) return "private_access_unavailable";
+  try {
+    const allowed = await browser.extension?.isAllowedIncognitoAccess?.();
+    return allowed === false ? "ok" : allowed === true ? "private_access_enabled" : "private_access_unavailable";
+  } catch (_) { return "private_access_unavailable"; }
+}
+
+async function siteAccessStatus() {
+  try {
+    if (await browser.permissions?.contains?.({origins}) === true) return "ok";
+  } catch (_) { /* Safari did not verify the grant. */ }
+  return "site_access_required";
 }
 
 function forget(id) {
@@ -297,7 +313,7 @@ async function runPage(pin, options) {
 }
 
 const wireSize = value => JSON.stringify(value).replace(/[\/<>&\x7f-\uffff]/g, "\\u0000").length;
-// Reserve room for the native envelope; v3 writes the ASCII PNG without escaping slashes.
+// Reserve room for the native envelope; Swift writes the ASCII PNG without escaping slashes.
 const inlineImageFits = (image, metadata) => image.length <= imageChunkSize && wireSize(metadata) + image.length + 128 <= limit;
 
 async function listTabs(expires) {
@@ -794,7 +810,7 @@ async function execute(request, armID, authorize) {
 }
 
 function bound(answer, operation) {
-  // Swift's v3 framing does not escape slashes; PNG/base64 ASCII needs no JSON escaping.
+  // Swift's framing does not escape slashes; PNG/base64 ASCII needs no JSON escaping.
   if (operation === "capture_chunk" && typeof answer.data === "string" && answer.data.length <= imageChunkSize) return answer;
   if (operation === "capture" && typeof answer.image === "string") {
     const {image, v, id, ...result} = answer;
@@ -814,31 +830,38 @@ function bound(answer, operation) {
 
 async function poll(profile) {
   const selection = selectionEpoch;
-  if (browser.extension?.inIncognitoContext !== false || await browser.extension?.isAllowedIncognitoAccess?.() !== false) {
+  if (await privateAccessStatus() !== "ok") {
     bufferedImage = undefined;
     return;
   }
-  if (profile !== enabledProfile) return;
-  const grant = await native("pull", {selectedProfile: profile, frontWindow: 3});
+  const setupReady = await siteAccessStatus() === "ok";
+  if (profile !== enabledProfile || selection !== selectionEpoch) return;
+  const grant = await native("pull", {selectedProfile: profile, frontWindow: 3, setupReady});
+  if (selection !== selectionEpoch) return;
+  if (grant?.status === "wrong_profile") { configure(undefined); return; }
+  if (!["empty", "claimed"].includes(grant?.status) || typeof grant.revision !== "string" || !uuid.test(grant.revision)) return;
+  const revision = grant.revision.toLowerCase();
+  if (bindingRevision && bindingRevision !== revision) resetSelection();
+  bindingRevision = revision;
+  const claimedSelection = selectionEpoch;
   const request = grant?.request;
   if (grant?.status !== "claimed" || typeof grant.profile !== "string" || grant.profile.toLowerCase() !== profile ||
       typeof grant.instance !== "string" || grant.instance.toLowerCase() !== instance ||
       request?.v !== version || typeof request.id !== "string" || !requestID.test(request.id)) return;
   const exact = (value, keys) => Object.keys(value).length === keys.length && keys.every(key => Object.hasOwn(value, key));
   if (request.operation === "qualify_window" &&
-      (!exact(grant, ["status", "profile", "instance", "request", "arm"]) || typeof grant.arm !== "string" ||
+      (!exact(grant, ["status", "revision", "profile", "instance", "request", "arm"]) || typeof grant.arm !== "string" ||
        grant.arm.length !== 36 || !uuid.test(grant.arm) || request.id.length !== 32 ||
        !exact(request, ["v", "id", "operation", "payload", "expires"]))) return;
   if (request.operation === "front_open_restore" &&
-      (!exact(grant, ["status", "profile", "instance", "request"]) || request.id.length !== 32 ||
+      (!exact(grant, ["status", "revision", "profile", "instance", "request"]) || request.id.length !== 32 ||
        !(exact(request, ["v", "id", "operation", "payload", "expires"]) ||
          (request.trace_front_window === true && exact(request, ["v", "id", "operation", "payload", "expires", "trace_front_window"]))))) return;
-  if (selection !== selectionEpoch) return;
   let result;
   try { result = await execute(request, typeof grant.arm === "string" ? grant.arm.toLowerCase() : undefined,
     () => native("check_front_window", {selectedProfile: profile, id: request.id})); }
   catch (_) { result = {status: uncertainStatus(request.operation, request.payload) ?? "browser_error"}; }
-  if (selection !== selectionEpoch && !(request.operation === "qualify_window" && result.status === "qualification_blocked")) {
+  if (claimedSelection !== selectionEpoch && !(request.operation === "qualify_window" && result.status === "qualification_blocked")) {
     result = {status: uncertainStatus(request.operation, request.payload) ?? "disconnected"};
     if (request.operation === "front_open_restore" && request.trace_front_window === true) result.trace_stage = "selection_changed";
   }
@@ -857,10 +880,15 @@ function schedule(delay = liveImage() ? imagePollInterval : interval) {
   }, delay);
 }
 
+function resetSelection() {
+  selectionEpoch++; readPinQualified = false; bufferedImage = undefined; qualificationArm = undefined; refs.clear(); tabs.clear();
+}
+
 function configure(profile) {
   const selected = typeof profile === "string" && uuid.test(profile) ? profile.toLowerCase() : undefined;
   if (enabledProfile !== selected) {
-    selectionEpoch++; readPinQualified = false; bufferedImage = undefined; qualificationArm = undefined; refs.clear(); tabs.clear();
+    bindingRevision = undefined;
+    resetSelection();
   }
   enabledProfile = selected;
   if (!enabledProfile && timer !== undefined) { clearTimeout(timer); timer = undefined; }
@@ -869,16 +897,31 @@ function configure(profile) {
 
 const ready = browser.storage.local.get("enabledProfile").then(value => configure(value.enabledProfile));
 ready.catch(() => {});
-async function setup(command) {
-  await ready;
-  if (command === "disable") {
-    configure(undefined);
-    await browser.storage.local.remove("enabledProfile");
-    return {status: "disabled"};
+async function setup(command, revision) {
+  // Local storage is a wake-up hint only. The native binding authorizes requests.
+  try { await ready; } catch (_) { /* The popup can still recover a native binding. */ }
+  const identity = await native("identify").catch(() => null);
+  if (identity?.status === "protocol_mismatch") return {status: "binding_unavailable"};
+  if (identity?.status !== "identified" || typeof identity.profile !== "string" || !uuid.test(identity.profile)) {
+    return {status: "identity_unavailable"};
   }
-  const identity = await native("identify");
-  if (identity?.status !== "identified" || !uuid.test(identity.profile)) return {status: identity?.status ?? "identity_unavailable"};
   const profile = identity.profile.toLowerCase();
+  if (command === "disable") {
+    if (browser.extension?.inIncognitoContext !== false) return {status: "private_access_unavailable"};
+    const result = await native("selection_clear");
+    if (result?.status === "disabled") {
+      configure(undefined);
+      try { await browser.storage.local.remove("enabledProfile"); } catch (_) { /* No native binding remains. */ }
+    }
+    return result ?? {status: "binding_unavailable"};
+  }
+  const privateStatus = await privateAccessStatus();
+  const permission = privateStatus === "ok" ? await siteAccessStatus() : privateStatus;
+  if (permission !== "ok") {
+    if (command !== "identify" || browser.extension?.inIncognitoContext !== false) return {status: permission};
+    const current = await native("selection_status").catch(() => null);
+    return {status: permission, canDisconnect: ["enabled", "connecting"].includes(current?.status)};
+  }
   if (command === "arm_qualification") {
     if (enabledProfile !== profile) return {status: "qualification_not_enabled"};
     const status = await permissionsStatus();
@@ -894,13 +937,15 @@ async function setup(command) {
     qualificationArm = {profile, selection, ends, id: result.arm.toLowerCase()};
     return {status: "qualification_armed", profile};
   }
-  if (command === "enable") {
-    const status = await permissionsStatus();
-    if (status !== "ok") return {status, profile};
-    await browser.storage.local.set({enabledProfile: profile});
+  const phase = command === "replace" ? "selection_replace" : command === "enable" ? "selection_connect" : "selection_status";
+  const result = await native(phase, command === "replace" ? {revision} : {});
+  if (["connecting", "enabled"].includes(result?.status)) {
     configure(profile);
+    try { await browser.storage.local.set({enabledProfile: profile}); } catch (_) { /* The active instance can still connect. */ }
+  } else if (["identified", "replacement_required"].includes(result?.status) && enabledProfile === profile) {
+    configure(undefined);
   }
-  return {status: enabledProfile === profile ? "enabled" : "identified", profile};
+  return result ?? {status: "binding_unavailable"};
 }
 
 // Only the bundled popup controls setup. The bundled placement page can report its own load.
@@ -911,8 +956,11 @@ browser.runtime.onMessage.addListener((request, sender, respond) => {
         sender.frameId === 0 && regular(sender.tab)) observeFocusPageLoad?.(sender.tab);
     return false;
   }
-  if (sender.id !== browser.runtime.id || sender.url !== browser.runtime.getURL("setup.html") ||
-      !["identify", "enable", "disable", "arm_qualification"].includes(request)) return false;
-  setupQueue = setupQueue.then(() => setup(request)).then(respond, () => respond({status: "setup_unavailable"}));
+  if (sender.id !== browser.runtime.id || sender.url !== browser.runtime.getURL("setup.html")) return false;
+  const replace = request?.command === "replace" && Object.keys(request).length === 2 &&
+    typeof request.revision === "string" && uuid.test(request.revision);
+  if (!replace && !["identify", "enable", "disable", "arm_qualification"].includes(request)) return false;
+  setupQueue = setupQueue.then(() => setup(replace ? "replace" : request, replace ? request.revision : undefined))
+    .then(respond, () => respond({status: "setup_unavailable"}));
   return true;
 });

@@ -5,7 +5,7 @@ import Foundation
 struct IPCError: Error { let status: String; init(_ status: String) { self.status = status } }
 
 enum IPC {
-    static let version: Int64 = 3
+    static let version: Int64 = 4
     static let limit = 65_536
     static let stateLimit = 262_144
     static let operations: Set<String> = ["status", "find", "open", "read", "close", "list", "page", "tab", "front_open", "front_open_restore", "capture", "capture_chunk", "qualify_window", "qualify_window_diagnose"]
@@ -115,6 +115,11 @@ enum IPC {
         let sender: Binding
         let received: Int64
         var frontWindowVersion: Int64? = nil
+        var setupReady: Bool? = nil
+
+        func isReady(at now: Int64) -> Bool {
+            setupReady == true && received <= now && received >= now - 4000
+        }
     }
 
     struct QualificationArm: Codable {
@@ -187,7 +192,7 @@ enum IPC {
         return string
     }
 
-    static func root(_ profile: UUID) throws -> URL {
+    private static func parent() throws -> URL {
         guard let groupID = Bundle.main.object(forInfoDictionaryKey: "AgentBrowserAppGroup") as? String,
               let group = FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: groupID) else {
             throw IPCError("app_group_unavailable")
@@ -195,9 +200,89 @@ enum IPC {
         // Do not accept a heartbeat or claim from an older installed extension.
         let parent = group.appendingPathComponent("agent-browser-ipc-v\(version)", isDirectory: true)
         try privateDirectory(parent)
-        let root = parent.appendingPathComponent(profile.uuidString, isDirectory: true)
+        return parent
+    }
+
+    static func root(_ profile: UUID) throws -> URL {
+        let root = try parent().appendingPathComponent(profile.uuidString, isDirectory: true)
         try privateDirectory(root)
         return root
+    }
+
+    struct Selection: Codable {
+        var profile: UUID? = nil
+        var revision: UUID? = nil
+
+        // The caller supplies Safari's authenticated sender, never a profile from the popup message.
+        mutating func apply(_ phase: String, profile sender: UUID, expected: UUID?) -> String {
+            if phase == "selection_status" {
+                return profile == sender ? "selected" : profile == nil ? "identified" : "replacement_required"
+            }
+            if phase == "selection_clear" {
+                guard profile == sender else { return "disabled" }
+                profile = nil
+            } else {
+                if phase == "selection_replace" {
+                    guard profile != nil, profile != sender, expected == revision else { return "stale_selection" }
+                } else if let profile, profile != sender { return "replacement_required" }
+                if profile == sender { return "selected" }
+                profile = sender
+            }
+            revision = UUID()
+            return profile == nil ? "disabled" : "selected"
+        }
+    }
+
+    // Hold a shared lock for the lifetime of a host request. A switch cannot reroute it.
+    static func lockedSelection(exclusive: Bool = false) throws -> (Int32, URL, Selection) {
+        let parent = try parent()
+        let fd = try lock(parent, "selection.lock", exclusive: exclusive)
+        let path = parent.appendingPathComponent("selection.json")
+        do {
+            let data = try readPrivateFile(path, limit: 1024)
+            let state = try data.map { try JSONDecoder().decode(Selection.self, from: $0) } ?? Selection()
+            guard state.profile == nil || state.revision != nil else { throw IPCError("binding_unavailable") }
+            return (fd, path, state)
+        } catch {
+            close(fd)
+            throw error
+        }
+    }
+
+    static func selection(_ phase: String, sender: Binding, expected: UUID?) throws -> [String: Any] {
+        let (fd, path, initial) = try lockedSelection(exclusive: phase != "selection_status")
+        defer { close(fd) }
+        var selection = initial
+        var status = selection.apply(phase, profile: sender.profile, expected: expected)
+        if selection.revision != initial.revision {
+            func resetMailbox(_ profile: UUID) throws {
+                let root = try root(profile)
+                try access(root) { state, update in
+                    // A crashed host may have released its lock after dispatch. Don't switch during that lease.
+                    if let lease = state.lease, lease.claim != nil, lease.result == nil, lease.expires > now {
+                        throw IPCError("busy")
+                    }
+                    state = State()
+                    update = true
+                }
+            }
+            if let outgoing = initial.profile, outgoing != sender.profile {
+                try resetMailbox(outgoing)
+            }
+            try resetMailbox(sender.profile)
+            try JSONEncoder().encode(selection).write(to: path, options: .atomic)
+        }
+        if phase == "selection_status", status == "selected" {
+            let root = try root(sender.profile)
+            let now = Self.now
+            let ready = try access(root) { state, _ in
+                state.presence.map { $0.sender == sender && $0.isReady(at: now) } ?? false
+            }
+            status = ready ? "enabled" : "connecting"
+        } else if status == "selected" { status = "connecting" }
+        var response = ["status": status]
+        if status == "replacement_required", let revision = selection.revision { response["revision"] = revision.uuidString }
+        return response
     }
 
     private static func privateDirectory(_ url: URL) throws {
@@ -209,7 +294,7 @@ enum IPC {
         }
     }
 
-    static func lock(_ root: URL, _ name: String) throws -> Int32 {
+    static func lock(_ root: URL, _ name: String, exclusive: Bool = true) throws -> Int32 {
         let fd = open(root.appendingPathComponent(name).path, O_RDWR | O_CREAT | O_NOFOLLOW | O_NONBLOCK, 0o600)
         guard fd >= 0 else { throw IPCError("mailbox_unavailable") }
         var info = stat()
@@ -218,7 +303,7 @@ enum IPC {
             close(fd)
             throw IPCError("unsafe_mailbox")
         }
-        guard flock(fd, LOCK_EX | LOCK_NB) == 0 else {
+        guard flock(fd, (exclusive ? LOCK_EX : LOCK_SH) | LOCK_NB) == 0 else {
             let status = errno == EWOULDBLOCK ? "busy" : "mailbox_unavailable"
             close(fd)
             throw IPCError(status)
@@ -245,17 +330,22 @@ enum IPC {
         return result
     }
 
-    private static func readState(_ path: URL) throws -> State {
+    private static func readPrivateFile(_ path: URL, limit: Int) throws -> Data? {
         let fd = open(path.path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK)
-        if fd < 0 && errno == ENOENT { return State() }
+        if fd < 0 && errno == ENOENT { return nil }
         guard fd >= 0 else { throw IPCError("mailbox_unavailable") }
         let file = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
         defer { try? file.close() }
         var info = stat()
         guard fstat(fd, &info) == 0, info.st_uid == geteuid(), info.st_mode & mode_t(S_IFMT) == mode_t(S_IFREG),
-              let data = try file.read(upToCount: stateLimit + 1), data.count <= stateLimit else {
+              let data = try file.read(upToCount: limit + 1), data.count <= limit else {
             throw IPCError("unsafe_mailbox")
         }
+        return data
+    }
+
+    private static func readState(_ path: URL) throws -> State {
+        guard let data = try readPrivateFile(path, limit: stateLimit) else { return State() }
         return try JSONDecoder().decode(State.self, from: data)
     }
 }

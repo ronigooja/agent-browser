@@ -15,7 +15,7 @@ test -f "$bundle/manifest.json"
 "$app/Contents/MacOS/AgentBrowserSafari" verify-gate
 ```
 
-On Linux, run `node --test safari-background/background.test.js` and `python3 -m unittest discover -s safari-background -p bridge_test.py` for the mocked adapter checks.
+On Linux, run `node --test safari-background/*.test.js` and `python3 -m unittest discover -s safari-background -p bridge_test.py` for the mocked setup and adapter checks.
 
 For live testing use a runner provisioned for signing both targets with the same Apple Development team: omit `CODE_SIGNING_ALLOWED=NO` and pass `DEVELOPMENT_TEAM=<team-id>`. Verify `codesign -d --entitlements :-` on the app and its `.appex`: both must be sandboxed and share `<team-id>.com.ronigooja.agentbrowser.safaribackground`. Verify the expanded group in both `Info.plist` files. Unsigned artifacts and unsigned-extension developer settings are not substitutes for the signed App Group. Registration and distribution/notarization are separate from compile/packaging checks.
 
@@ -23,28 +23,21 @@ For a downloadable development build, configure the GitHub environment `safari-s
 
 ## Explicit setup
 
-1. Place the signed app at `~/Applications/AgentBrowserSafari.app` (or configure its absolute binary path) and open that **app** once without arguments to register its embedded extension. This does not open Safari. Enable the extension only in the intended **named** Safari profile; turn off **Allow in Private Browsing**. Do not use a Safari web app or the unnamed default context. The operator, not a UUID or window order, identifies the named profile in Safari.
-2. In that profile, open an ordinary HTTP(S) page such as `https://example.com/`, not the Safari Start Page. Use the extension’s toolbar button to grant access to **all websites** once. In the **Agent Browser Safari Setup** popup, click **Enable background requests**. Expect `enabled` and a UUID. If the all-sites option is unavailable, do not grant access site by site. Set the MCP process environment:
+1. Place the signed app at `~/Applications/AgentBrowserSafari.app`, open it, and click **Open Safari Extension Settings**. Enable Agent Browser only in the intended **named** Safari profile and leave Private Browsing access off.
+2. Open a regular website in that profile, click Agent Browser in the toolbar, and follow the popup. Choose **Connect this profile** and wait for **Connected**. If Safari does not offer broad website access, do not grant it site by site. No profile ID or MCP setting is required; `AGENT_BROWSER_SAFARI_BINARY` is only for a non-default app location.
+3. The popup can stay closed during requests. **Disconnect** clears the binding; disabling the extension or revoking permission in Safari separately removes browser access. Switching profiles requires confirmation in the new profile. The native host uses only the App Group binding, written by the signed extension for the Safari-authenticated `SFExtensionProfileKey`.
 
-   ```sh
-   export AGENT_BROWSER_SAFARI_PROFILE='<UUID shown by the setup popup>'
-   # Only for a non-default installation:
-   export AGENT_BROWSER_SAFARI_BINARY='/absolute/path/AgentBrowserSafari.app/Contents/MacOS/AgentBrowserSafari'
-   ```
-
-3. The popup may remain closed for all calls. **Disable background requests** clears the local profile selection and stops polling; revoke permissions or disable the extension in Safari Settings to remove browser access as well. The JavaScript selection is checked against `SFExtensionProfileKey` in native code on every pull/result. Missing, invalid, private, different-profile and stale-instance contexts do not get write authority.
-
-For an explicitly approved update, replace the existing signed app with a build that contains the matching extension; do not install a second copy. Recheck the intended profile's settings, popup and connection. A recognized old host rejection signals `update_required`; ordinary disconnection does not prove an update or reinstall is needed. Protocol versions use separate mailboxes and cannot claim each other's leases.
+For an explicitly approved update, replace the existing signed app with the matching bundle; do not install a second copy. On the first update from protocol v3 or older, connect again in the popup; remove the obsolete `AGENT_BROWSER_SAFARI_PROFILE` setting at your convenience. Protocol versions use separate mailboxes. An ordinary disconnect does not establish a need to reinstall.
 
 ## Removal assistance
 
-In Safari Settings → Extensions, select Agent Browser and click **Uninstall**. If Safari says the extension is part of `AgentBrowserSafari`, follow its Finder prompt to move the companion app to Trash. Return to Safari and verify the extension is absent from every named profile where it was enabled.
+To clear the saved profile as well, choose **Disconnect** in the popup before uninstalling. In Safari Settings → Extensions, select Agent Browser and click **Uninstall**. If Safari says the extension is part of `AgentBrowserSafari`, follow its Finder prompt to move the companion app to Trash. Return to Safari and verify the extension is absent from every named profile where it was enabled.
 
 If the companion remains after verified browser removal, `setup_extension` with `action: "cleanup_uninstall"` can move the default app to Trash after the user confirms removal and approves cleanup. Set `AGENT_BROWSER_SAFARI_TEAM_ID` to the Apple Team ID from the trusted signing configuration, not the app being removed. Cleanup verifies the host and nested extension and leaves App Group data, profile settings, and custom companion paths untouched. Clear obsolete MCP environment entries after cleanup.
 
 ## Internal adapter contract
 
-Load `safari-background/bridge.py` and call `request(operation, payload, timeout)` like the Chrome adapter. Timeouts are seconds, >0 and ≤300. The subprocess command is `AgentBrowserSafari ipc`; it receives one UTF-8 JSON object followed by EOF and returns one UTF-8 JSON object. Input `{v:3,id,profile,operation,payload,expires}` has a 32-character lowercase hex request ID, explicit profile UUID, and absolute Unix milliseconds deadline. Output is `{v:3,id,status,...}`; the Python adapter strips version and request ID. Neither the binary nor the Python adapter is a public user CLI.
+Load `safari-background/bridge.py` and call `request(operation, payload, timeout)` like the Chrome adapter. Timeouts are seconds, >0 and ≤300. The internal subprocess `AgentBrowserSafari ipc` takes one UTF-8 JSON object followed by EOF and returns one object. Input `{v:4,id,operation,payload,expires}` uses a 32-character lowercase hex ID and a Unix-millisecond deadline. A host request holds the binding stable until it exits; no caller can supply a profile. The adapter strips `v` and `id` from the response.
 
 - `status {}` checks transport, private access, and the broad grant. It does not establish document pinning or prove that a window exists.
 - `find {url}` returns `tabs:[{ref,url,title}]` for origin/path matches in eligible regular windows. `open {url}` reuses exactly one exact match, or creates an inactive tab in a single unambiguous regular window and returns `{tab,created,ownership?}`. It never creates a window. No eligible regular window returns `no_regular_window`, not a claim of global zero windows.
@@ -85,7 +78,7 @@ The internal `qualify_window_diagnose {}` operation samples only the native host
 
 With separate operator consent for possible focus changes or placement in a different profile, use the signed production extension in two distinguishable disposable named profiles:
 
-1. Independently confirm the intended named profile and match its popup UUID to `AGENT_BROWSER_SAFARI_PROFILE`. With background requests already enabled, click **Arm one zero-window qualification (120 seconds)** in that profile's setup popup. The arm is tied to the browser-authenticated UUID and the current background instance; restarting it or changing the setup selection invalidates the arm. The caller cannot arm it.
+1. In the intended named profile, verify the popup shows **Connected**, then choose **Arm one zero-window qualification (120 seconds)** under **Advanced**. Changing the binding or restarting the background instance invalidates the arm. The caller cannot arm it.
 2. Close all Safari windows without quitting, bring a different app with a window to the foreground, and independently record the window/focus preconditions. Within the arm lifetime, call `setup_extension` once with `browser: "safari"`, `action: "qualify_window"`, and `approved: true`. The native host requires a fresh heartbeat and an already running Safari, watches the foreground app, and requires a console-session Quartz `.optionAll` snapshot positively showing the foreground app. If the snapshot includes Safari-owned surfaces, the host accepts them only when it already has Accessibility trust and a read-only, app-wide `AXWindows` query returns an empty array. No permissions are requested; failed screen-capture preflight or incomplete evidence blocks qualification. The lease lasts at most four seconds; the extension independently requires an empty unfiltered WebExtension window snapshot immediately before the single create call. These are separate snapshots, not an atomic global guarantee.
 3. `qualification_blocked` means the create call was not dispatched and returns only a fixed `reason`: `arm_missing_or_invalid`, `safari_not_running`, `foreground_unverified`, `screen_capture_unavailable`, `window_snapshot_unavailable`, `accessibility_untrusted`, `safari_windows_present`, `lease_expired`, `permissions_unverified`, or `mailbox_unavailable`. `unconfirmed` means the outcome could not be proved; a window may have been created. `candidate_observed` reports a fixture candidate, not proof of profile placement or absence of transient activation. None of these outcomes include identifiers, content, or cleanup rights. Do not retry or fall back automatically.
 4. For a candidate or an uncertain result, independently check native Safari profile placement and focus before claiming success. Leave any fixture for the user to inspect or close manually. Repeat only with renewed consent and a fresh arm. Verify stopped, wrong-profile, existing-window and expired-arm controls, and compare immediate and idle behavior. No live qualification is established by the mocked tests.
