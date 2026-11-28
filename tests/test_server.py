@@ -343,11 +343,16 @@ class ServerTest(unittest.TestCase):
         reply = self.setup("front_open_restore", browser="safari", approved=True)
         self.assertEqual(reply["status"], "safari_window_candidate")
         self.assertEqual(reply["focus"], "restored")
+        self.assertIs(reply["verification_required"], True)
         self.assertNotIn("ref", reply)
         self.assertEqual([(op, data) for op, data, _ in self.safari.calls], [("front_open_restore", {})])
         self.safari.front_restore_reply = {"status": "timeout"}
         self.assertEqual(self.setup("front_open_restore", browser="safari", approved=True)["status"], "safari_window_unconfirmed")
         self.assertEqual(len(self.safari.calls), 2)
+        self.safari.front_restore_reply = {"status": "safari_window_blocked", "reason": "extension_windows_present"}
+        blocked = self.setup("front_open_restore", browser="safari", approved=True)
+        self.assertEqual(blocked["reason"], "extension_windows_present")
+        self.assertIs(blocked["dispatched"], False)
 
     def test_safari_window_diagnostic_never_sends_qualification(self):
         reasons = ("accessibility_query_failed", "quartz_snapshot_unavailable", "quartz_owner_unverified",

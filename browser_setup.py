@@ -29,6 +29,15 @@ QUALIFICATION_DIAGNOSTIC_BLOCKERS = {
     "accessibility_timeout_configuration_failed": "The signed host could not configure a bounded Accessibility query.",
     "accessibility_result_invalid": "Safari's Accessibility reply was not a verified window list.",
 }
+FRONT_WINDOW_BLOCKERS = {
+    **{key: QUALIFICATION_BLOCKERS[key] for key in (
+        "safari_not_running", "foreground_unverified", "mailbox_unavailable", "lease_expired",
+        "permissions_unverified", "window_snapshot_unavailable",
+    )},
+    "console_unverified": "The current macOS console session could not be verified.",
+    "extension_not_fresh": "The selected Safari profile did not have a fresh compatible extension connection.",
+    "extension_windows_present": "The Safari extension still sees an open window.",
+}
 
 
 def profile_directory(value):
@@ -121,9 +130,11 @@ class Setup:
             focus = reply.get("focus")
             if focus not in ("restored", "already_safari", "user_changed", "unconfirmed"):
                 focus = "unconfirmed"
-            return result(status, "safari", "Verify the window’s actual named Safari profile before using it. No target URL or automatic cleanup was authorized.", focus=focus)
+            return result(status, "safari", "Verify the window’s actual named Safari profile before using it. No target URL or automatic cleanup was authorized.", focus=focus, verification_required=True)
         if status == "safari_window_blocked":
-            return result(status, "safari", "A precondition for opening the neutral Safari window was not met. No window creation request was sent.", dispatched=False)
+            reason = reply.get("reason")
+            if isinstance(reason, str) and reason in FRONT_WINDOW_BLOCKERS:
+                return result(status, "safari", FRONT_WINDOW_BLOCKERS[reason] + " No window creation request was sent.", reason=reason, dispatched=False)
         if status in ("extension_disconnected", "extension_required", "permission_required", "profile_required"):
             return blocker("safari", reply)
         return result("safari_window_unconfirmed", "safari", "Could not verify the window outcome. Inspect Safari; no retry was sent.")
