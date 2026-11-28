@@ -170,6 +170,18 @@ test("setup keeps permission failures distinct and does not connect without Safa
   }
 });
 
+test("setup distinguishes missing profile evidence from native messaging failure", async () => {
+  for (const [identity, status] of [[{status: "safari_profile_missing"}, "safari_profile_missing"],
+    [{status: "identified", profile: "bad"}, "safari_profile_not_uuid"], [new Error("offline"), "native_connection_unavailable"]]) {
+    const browser = await harness({initiallySelected: false, nativeMessage: async message => {
+      assert.equal(message.phase, "identify");
+      if (identity instanceof Error) throw identity;
+      return identity;
+    }});
+    assert.equal((await browser.popup("identify")).status, status);
+  }
+});
+
 async function qualificationHarness(options) {
   const arm = randomUUID();
   let attempts = 0, result, next;

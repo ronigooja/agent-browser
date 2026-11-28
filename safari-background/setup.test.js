@@ -21,9 +21,10 @@ async function popup(replies, request) {
     return replies.shift();
   }}, permissions: {request}};
   const flush = () => new Promise(resolve => setImmediate(resolve));
-  vm.runInNewContext(source, {document, browser, setTimeout() {}, clearTimeout() {}});
+  let timer;
+  vm.runInNewContext(source, {document, browser, setTimeout(callback) { timer = callback; }, clearTimeout() { timer = undefined; }});
   await flush();
-  return {at: id => elements.get(id), messages, flush};
+  return {at: id => elements.get(id), messages, flush, tick: () => timer()};
 }
 
 test("connect is shown only when ready, and Connected requires the native enabled result", async () => {
@@ -33,10 +34,12 @@ test("connect is shown only when ready, and Connected requires the native enable
   ui.at("enable").click(false);
   assert.deepEqual(ui.messages, ["identify"]);
   ui.at("enable").click(); await ui.flush();
-  assert.match(ui.at("state").textContent, /Not verified/);
-  ui.at("check").click(); await ui.flush();
-  assert.equal(ui.at("state").textContent, "Connected.");
-  assert.doesNotMatch(ui.at("detail").textContent, /not-shown/);
+  assert.equal(ui.at("state").textContent, "Connecting…");
+  assert.equal(ui.at("check").hidden, true);
+  ui.tick(); await ui.flush();
+  assert.equal(ui.at("state").textContent, "Connected");
+  assert.equal(ui.at("options").hidden, false);
+  assert.equal(ui.at("enable").hidden, true);
   ui.at("disable").click(); await ui.flush();
   assert.equal(ui.at("state").textContent, "Disconnected");
 });
@@ -44,13 +47,14 @@ test("connect is shown only when ready, and Connected requires the native enable
 test("replacement needs a separate confirmation for the same revision", async () => {
   const first = "first", second = "second";
   const ui = await popup([{status: "replacement_required", revision: first},
-    {status: "replacement_required", revision: second}, {status: "connecting"}]);
+    {status: "stale_selection"}, {status: "replacement_required", revision: second}, {status: "connecting"}]);
   ui.at("confirmReplace").click();
   assert.deepEqual(ui.messages, ["identify"]);
   ui.at("replace").click();
+  ui.at("confirmReplace").click(); await ui.flush();
   ui.at("check").click(); await ui.flush();
   ui.at("confirmReplace").click();
-  assert.deepEqual(ui.messages, ["identify", "identify"]);
+  assert.deepEqual(ui.messages, ["identify", {command: "replace", revision: first}, "identify"]);
   ui.at("replace").click(); ui.at("confirmReplace").click(); await ui.flush();
   assert.deepEqual(ui.messages.at(-1), {command: "replace", revision: second});
 });
@@ -68,5 +72,7 @@ test("website access needs a trusted click and does not bind a profile", async (
   ui.at("grant").click(); await ui.flush();
   assert.deepEqual(grants, [{origins: ["http://*/*", "https://*/*"]}]);
   assert.deepEqual(ui.messages, ["identify", "identify"]);
-  assert.match(ui.at("state").textContent, /still off/);
+  assert.equal(ui.at("state").textContent, "Website access not granted");
+  assert.equal(ui.at("grant").hidden, true);
+  assert.equal(ui.at("check").hidden, false);
 });

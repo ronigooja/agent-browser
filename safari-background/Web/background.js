@@ -902,9 +902,9 @@ async function setup(command, revision) {
   try { await ready; } catch (_) { /* The popup can still recover a native binding. */ }
   const identity = await native("identify").catch(() => null);
   if (identity?.status === "protocol_mismatch") return {status: "binding_unavailable"};
-  if (identity?.status !== "identified" || typeof identity.profile !== "string" || !uuid.test(identity.profile)) {
-    return {status: "identity_unavailable"};
-  }
+  if (["safari_profile_missing", "safari_profile_not_uuid"].includes(identity?.status)) return {status: identity.status};
+  if (identity?.status !== "identified") return {status: "native_connection_unavailable"};
+  if (typeof identity.profile !== "string" || !uuid.test(identity.profile)) return {status: "safari_profile_not_uuid"};
   const profile = identity.profile.toLowerCase();
   if (command === "disable") {
     if (browser.extension?.inIncognitoContext !== false) return {status: "private_access_unavailable"};
