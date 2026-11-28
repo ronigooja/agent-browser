@@ -269,9 +269,11 @@ func runFrontWindow(id: String, profile: UUID, browser: NSRunningApplication?, e
             var record = extensionTrace
             if let checks = IPC.integer(record["trace_checks"]) {
                 record["trace_checks"] = checks & 0x3fff
-                record["url_rechecks"] = checks >> 16
+                record["url_rechecks"] = (checks >> 16) & 3
                 let urlState = ["not_reported", "missing", "empty", "other"]
                 record["url_state"] = urlState[Int((checks >> 14) & 3)]
+                let stopReason = ["not_reported", "pending_mismatch", "time_budget", "count_budget"]
+                record["url_recheck_stop"] = stopReason[Int((checks >> 18) & 3)]
             }
             record["host_stage"] = traceStage
             record["activations"] = observed.activations.map(category)

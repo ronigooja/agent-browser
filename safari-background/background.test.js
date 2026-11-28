@@ -252,18 +252,20 @@ test("front window trace is opt-in, strictly framed, and reports only bounded ch
 });
 
 test("front window only settles a missing URL on the same tab within the bounded read budget", async () => {
-  for (const [urls, expected, samples, bits, replacement, pending] of [
+  for (const [urls, expected, samples, bits, replacement, pending, snapshotDelay] of [
     [[undefined, "about:blank"], "safari_window_candidate", 2, 1 << 16],
     [["", "about:blank"], "safari_window_candidate", 2, 1 << 16],
-    [[undefined], "safari_window_unconfirmed", 4, 4096 | (1 << 14) | (3 << 16)],
-    [[""], "safari_window_unconfirmed", 4, 4096 | (2 << 14) | (3 << 16)],
+    [[undefined], "safari_window_unconfirmed", 4, 4096 | (1 << 14) | (3 << 16) | (3 << 18)],
+    [[""], "safari_window_unconfirmed", 4, 4096 | (2 << 14) | (3 << 16) | (3 << 18)],
     [[url, "about:blank"], "safari_window_unconfirmed", 1, 4096 | (3 << 14)],
     [[undefined, "about:blank"], "safari_window_unconfirmed", 2, undefined, true],
-    [[undefined, "about:blank"], "safari_window_unconfirmed", 1, 4096 | (1 << 14), false, url],
+    [[undefined, "about:blank"], "safari_window_unconfirmed", 1, 4096 | (1 << 14) | (1 << 18), false, url],
+    [["", "about:blank"], "safari_window_unconfirmed", 1, 4096 | (2 << 14) | (2 << 18), false, undefined, 120],
   ]) {
     let reads = 0;
     const browser = await frontWindowHarness({getAll: async ({populate}) => {
       if (!populate) return [];
+      if (snapshotDelay) browser.advance(snapshotDelay);
       const committed = urls[Math.min(reads, urls.length - 1)];
       const id = replacement && reads > 0 ? 2 : existing.id;
       reads++;
