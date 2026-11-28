@@ -54,7 +54,7 @@ class Fake:
             return {"status": getattr(self, "qualification_status", "candidate_observed"), "cleanup_token": "not-a-grant",
                     **getattr(self, "qualification_fields", {})}
         if operation == "qualify_window_diagnose":
-            return {"status": "qualification_blocked", "reason": "accessibility_query_failed"}
+            return {"status": "qualification_blocked", "reason": getattr(self, "diagnostic_reason", "accessibility_query_failed")}
         raise AssertionError(operation)
 
     def profiles(self):
@@ -336,10 +336,15 @@ class ServerTest(unittest.TestCase):
         self.assertNotIn("reason", reply)
 
     def test_safari_window_diagnostic_never_sends_qualification(self):
-        reply = self.setup("qualify_window_diagnose", browser="safari")
-        self.assertEqual(reply["reason"], "accessibility_query_failed")
-        self.assertIs(reply["dispatched"], False)
-        self.assertEqual([(op, data) for op, data, _ in self.safari.calls], [("qualify_window_diagnose", {})])
+        reasons = ("accessibility_query_failed", "quartz_snapshot_unavailable", "quartz_owner_unverified",
+                   "accessibility_timeout_configuration_failed", "accessibility_result_invalid")
+        for reason in reasons:
+            with self.subTest(reason=reason):
+                self.safari.diagnostic_reason = reason
+                reply = self.setup("qualify_window_diagnose", browser="safari")
+                self.assertEqual(reply["reason"], reason)
+                self.assertIs(reply["dispatched"], False)
+        self.assertEqual([(op, data) for op, data, _ in self.safari.calls], [("qualify_window_diagnose", {})] * len(reasons))
 
     def test_setup_consent_profile_connection(self):
         self.chrome.state = "extension_required"

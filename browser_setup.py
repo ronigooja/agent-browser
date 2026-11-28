@@ -22,6 +22,13 @@ QUALIFICATION_BLOCKERS = {
     "permissions_unverified": "The extension could not verify the access and browser checks required for this test.",
     "mailbox_unavailable": "The native host could not publish the test request to the extension mailbox.",
 }
+QUALIFICATION_DIAGNOSTIC_BLOCKERS = {
+    **QUALIFICATION_BLOCKERS,
+    "quartz_snapshot_unavailable": "The signed host did not receive a usable WindowServer snapshot.",
+    "quartz_owner_unverified": "The signed host could not verify the owner of a WindowServer surface.",
+    "accessibility_timeout_configuration_failed": "The signed host could not configure a bounded Accessibility query.",
+    "accessibility_result_invalid": "Safari's Accessibility reply was not a verified window list.",
+}
 
 
 def profile_directory(value):
@@ -95,9 +102,9 @@ class Setup:
         reply = self.service.request("safari", "qualify_window_diagnose")
         status, reason = reply["status"], reply.get("reason")
         if status == "qualification_ready":
-            return result(status, "safari", "Native preflight passed. No window was opened and no arm was consumed.", dispatched=False)
-        if status == "qualification_blocked" and isinstance(reason, str) and reason in QUALIFICATION_BLOCKERS:
-            return result(status, "safari", QUALIFICATION_BLOCKERS[reason], reason=reason, dispatched=False)
+            return result(status, "safari", "Native preflight passed for this snapshot only. Extension readiness and approval were not checked. No window was opened and no arm was consumed.", dispatched=False)
+        if status == "qualification_blocked" and isinstance(reason, str) and reason in QUALIFICATION_DIAGNOSTIC_BLOCKERS:
+            return result(status, "safari", QUALIFICATION_DIAGNOSTIC_BLOCKERS[reason], reason=reason, dispatched=False)
         if status in ("extension_disconnected", "extension_required", "permission_required", "profile_required"):
             return blocker("safari", reply)
         return result("diagnostic_unavailable", "safari", "No verified native preflight result was returned.", dispatched=False)
