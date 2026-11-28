@@ -227,7 +227,8 @@ test("front window trace is opt-in, strictly framed, and reports only bounded ch
   assert.equal(await browser.request({requestExtras: {trace_front_window: false}}), undefined);
   assert.equal(await browser.request({requestExtras: {trace_front_window: true, extra: true}}), undefined);
   assert.deepEqual(await browser.request({requestExtras: {trace_front_window: true}}),
-    {status: "safari_window_candidate", trace_stage: "candidate", trace_checks: 0});
+    {status: "safari_window_candidate", trace_stage: "fixture_candidate", trace_checks: 0});
+  assert.equal(browser.windowCreates[0].url, "http://127.0.0.1:8765/safari-focus.html");
   const rejected = await frontWindowHarness({qualificationThrows: true});
   assert.deepEqual(await rejected.request({requestExtras: {trace_front_window: true}}),
     {status: "safari_window_unconfirmed", trace_stage: "create_rejected"});
@@ -252,15 +253,17 @@ test("front window trace is opt-in, strictly framed, and reports only bounded ch
 });
 
 test("front window only settles a missing URL on the same tab within the bounded read budget", async () => {
+  const fixture = "http://127.0.0.1:8765/safari-focus.html";
   for (const [urls, expected, samples, bits, replacement, pending, snapshotDelay] of [
-    [[undefined, "about:blank"], "safari_window_candidate", 2, 1 << 16],
-    [["", "about:blank"], "safari_window_candidate", 2, 1 << 16],
+    [[undefined, fixture], "safari_window_candidate", 2, 1 << 16],
+    [["", fixture], "safari_window_candidate", 2, 1 << 16],
     [[undefined], "safari_window_unconfirmed", 12, 4096 | (1 << 14) | (3 << 16) | (3 << 18) | (3 << 20)],
     [[""], "safari_window_unconfirmed", 12, 4096 | (2 << 14) | (3 << 16) | (3 << 18) | (3 << 20)],
-    [[url, "about:blank"], "safari_window_unconfirmed", 1, 4096 | (3 << 14)],
-    [[undefined, "about:blank"], "safari_window_unconfirmed", 2, undefined, true],
-    [[undefined, "about:blank"], "safari_window_unconfirmed", 1, 4096 | (1 << 14) | (1 << 18), false, url],
-    [["", "about:blank"], "safari_window_unconfirmed", 2, 4096 | (2 << 14) | (2 << 18) | (1 << 20) | (34 << 22), false, undefined, 120],
+    [[url, fixture], "safari_window_unconfirmed", 1, 4096 | (3 << 14)],
+    [["about:blank", fixture], "safari_window_unconfirmed", 1, 4096 | (3 << 14)],
+    [[undefined, fixture], "safari_window_unconfirmed", 2, undefined, true],
+    [[undefined, fixture], "safari_window_unconfirmed", 1, 4096 | (1 << 14) | (1 << 18), false, url],
+    [["", fixture], "safari_window_unconfirmed", 2, 4096 | (2 << 14) | (2 << 18) | (1 << 20) | (34 << 22), false, undefined, 120],
   ]) {
     let reads = 0;
     const browser = await frontWindowHarness({getAll: async ({populate}) => {

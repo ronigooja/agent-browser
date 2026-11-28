@@ -91,7 +91,7 @@ enum IPC {
 
     static func frontWindowTrace(_ answer: [String: Any]) -> [String: Any] {
         guard let stage = answer["trace_stage"] as? String,
-              ["create_rejected", "snapshot_rejected", "postcheck_failed", "candidate",
+              ["create_rejected", "snapshot_rejected", "postcheck_failed", "candidate", "fixture_candidate",
                "postcheck_error", "selection_changed"].contains(stage) else { return [:] }
         var trace: [String: Any] = ["trace_stage": stage]
         if let checks = integer(answer["trace_checks"]), (0...0x1fff_ffff).contains(checks) {

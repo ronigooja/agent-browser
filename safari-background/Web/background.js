@@ -9,6 +9,7 @@ const limit = 65536;
 const version = 3;
 const qualificationURL = "https://example.com/#agent-browser-zero-window";
 const frontWindowURL = "about:blank";
+const frontWindowTraceURL = "http://127.0.0.1:8765/safari-focus.html";
 const qualificationLifetime = 120000;
 const imageLimit = 12 * 1024 * 1024;
 const imageChunkSize = 48000;
@@ -593,6 +594,7 @@ async function frontOpen({url}, expires) {
 }
 
 async function frontOpenRestore(expires, authorize, trace) {
+  const targetURL = trace ? frontWindowTraceURL : frontWindowURL;
   const unavailable = {status: "safari_window_unconfirmed"};
   const blocked = reason => ({status: "safari_window_blocked", reason});
   if (!authorize) return blocked("foreground_unverified");
@@ -630,7 +632,7 @@ async function frontOpenRestore(expires, authorize, trace) {
   // Never send caller data to windows.create, navigate the candidate, register its tab, or allocate ownership.
   let stage = "create_rejected";
   try {
-    const created = await browser.windows.create({url: frontWindowURL, type: "normal", focused: true, incognito: false});
+    const created = await browser.windows.create({url: targetURL, type: "normal", focused: true, incognito: false});
     const createdAt = performance.now();
     // Only re-read a still-matching candidate whose committed URL has not been reported yet.
     // A known different URL or pending destination is never eligible for another read.
@@ -657,9 +659,9 @@ async function frontOpenRestore(expires, authorize, trace) {
           if (await setupStatus() !== "ok" || !stable() || !normal(window) || window.id !== created.id ||
               window.focused !== true || !regular(current) || current.id !== firstTabID ||
               current.windowId !== created.id || current.active !== true ||
-              (current.pendingUrl !== undefined && current.pendingUrl !== frontWindowURL)) return 2 << 20;
+              (current.pendingUrl !== undefined && current.pendingUrl !== targetURL)) return 2 << 20;
           const elapsed = Math.min(100, Math.max(0, Math.round((performance.now() - createdAt) / 10)));
-          if (current.url === frontWindowURL) return (1 << 20) | (elapsed << 22);
+          if (current.url === targetURL) return (1 << 20) | (elapsed << 22);
           if (current.url !== undefined && current.url !== "") return 2 << 20;
         } catch (_) { return 2 << 20; }
       }
@@ -682,11 +684,11 @@ async function frontOpenRestore(expires, authorize, trace) {
       if (attempt === 0) { firstTabID = tab.id; firstActivation = lastActivation; }
       if (tab.id !== firstTabID || lastActivation !== firstActivation) return unavailable;
       if (attempt > 0 && Date.now() >= settleUntil) return failure(4096, timeBudget |
-        (tab.url === frontWindowURL ? 0 : urlTrace(tab.url)) | await observeRejectedURL(tab, timeBudget));
-      if (tab.url !== frontWindowURL) {
+        (tab.url === targetURL ? 0 : urlTrace(tab.url)) | await observeRejectedURL(tab, timeBudget));
+      if (tab.url !== targetURL) {
         const missing = tab.url === undefined || tab.url === "";
         const stop = !missing ? 0 :
-          tab.pendingUrl !== undefined && tab.pendingUrl !== frontWindowURL ? pendingMismatch :
+          tab.pendingUrl !== undefined && tab.pendingUrl !== targetURL ? pendingMismatch :
           attempt >= 3 ? countBudget : Date.now() + 40 >= settleUntil ? timeBudget : 0;
         if (missing && !stop) {
           await new Promise(resolve => setTimeout(resolve, 40));
@@ -696,8 +698,8 @@ async function frontOpenRestore(expires, authorize, trace) {
         }
         return failure(4096, urlTrace(tab.url) | stop | await observeRejectedURL(tab, stop));
       }
-      if (tab.pendingUrl !== undefined && tab.pendingUrl !== frontWindowURL) return failure(8192);
-      return trace ? {status: "safari_window_candidate", trace_stage: "candidate", trace_checks: attempt << 16} : {status: "safari_window_candidate"};
+      if (tab.pendingUrl !== undefined && tab.pendingUrl !== targetURL) return failure(8192);
+      return trace ? {status: "safari_window_candidate", trace_stage: "fixture_candidate", trace_checks: attempt << 16} : {status: "safari_window_candidate"};
     }
   } catch (_) { return trace ? {...unavailable, trace_stage: stage} : unavailable; }
 }

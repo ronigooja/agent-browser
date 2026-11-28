@@ -275,8 +275,8 @@ func runFrontWindow(id: String, profile: UUID, browser: NSRunningApplication?, e
                 let stopReason = ["not_reported", "pending_mismatch", "time_budget", "count_budget"]
                 record["url_recheck_stop"] = stopReason[Int((checks >> 18) & 3)]
                 let observation = Int((checks >> 20) & 3)
-                record["late_url_observation"] = ["not_sampled", "blank_observed", "interrupted", "not_observed"][observation]
-                if observation == 1 { record["blank_observed_ms_after_create"] = (checks >> 22) * 10 }
+                record["late_url_observation"] = ["not_sampled", "target_observed", "interrupted", "not_observed"][observation]
+                if observation == 1 { record["target_observed_ms_after_create"] = (checks >> 22) * 10 }
             }
             record["host_stage"] = traceStage
             record["activations"] = observed.activations.map(category)
@@ -382,8 +382,23 @@ func runFrontWindow(id: String, profile: UUID, browser: NSRunningApplication?, e
             if trace { extensionTrace = IPC.frontWindowTrace(result) }
             var answer = IPC.frontWindowAnswer(trace ? IPC.withoutFrontWindowTrace(result) : result, id: id)
             guard answer["status"] as? String == "safari_window_candidate" else { return answer }
+            if trace && extensionTrace["trace_stage"] as? String != "fixture_candidate" { return uncertain }
             answer["verification_required"] = true
-            let focus = live() ? restoreFrontWindow(binding: binding, events: events, deadline: deadline, expires: leaseExpiry) : "unconfirmed"
+            if trace, live(), binding.original != binding.safari, beforeDispatchBlock() == nil,
+               let safari = binding.safari.live {
+                // One best-effort AppKit request for the already-running process. No launch or fallback.
+                traceStage = safari.activate(options: []) ? "activation_requested" : "activation_request_rejected"
+                if traceStage == "activation_requested" {
+                    let until = min(deadline, ProcessInfo.processInfo.systemUptime + 0.25)
+                    while live(), ProcessInfo.processInfo.systemUptime < until {
+                        let observed = events.snapshot()
+                        if observed.consoleChanged || !observed.activations.isEmpty || currentConsole() != binding.console { break }
+                        RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.01))
+                    }
+                }
+            }
+            let focus = live() ? restoreFrontWindow(binding: binding, events: events, deadline: deadline, expires: leaseExpiry,
+                                                   diagnosticActivation: trace) : "unconfirmed"
             focusOutcome = focus
             answer["focus"] = focus
             return answer
@@ -393,7 +408,8 @@ func runFrontWindow(id: String, profile: UUID, browser: NSRunningApplication?, e
     } while true
 }
 
-func restoreFrontWindow(binding: FrontBinding, events: FrontWindowEvents, deadline: TimeInterval, expires: Int64) -> String {
+func restoreFrontWindow(binding: FrontBinding, events: FrontWindowEvents, deadline: TimeInterval, expires: Int64,
+                        diagnosticActivation: Bool) -> String {
     // Drain pending notifications before making the one permitted activation request.
     RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.001))
     let front = RunningProcess(NSWorkspace.shared.frontmostApplication)
@@ -414,9 +430,9 @@ func restoreFrontWindow(binding: FrontBinding, events: FrontWindowEvents, deadli
           RunningProcess(original) == binding.original, RunningProcess(safari) == binding.safari,
           RunningProcess(NSWorkspace.shared.frontmostApplication) == binding.safari,
           events.allowsRestore(after: binding.safari) else { return "unconfirmed" }
-    // macOS 14+ cooperative request; no force flag, no Safari yield/Apple Event, no retry.
-    // A true return means the system allowed the request, not that focus changed.
-    guard original.activate(from: safari, options: []) else { return "unconfirmed" }
+    // Ordinary requests retain cooperative activation; the fixture uses a non-forcing request.
+    // A true return is not evidence that focus changed. Neither path retries or sends Apple Events.
+    guard (diagnosticActivation ? original.activate(options: []) : original.activate(from: safari, options: [])) else { return "unconfirmed" }
     let observeUntil = min(deadline, ProcessInfo.processInfo.systemUptime + 0.15)
     repeat {
         let current = RunningProcess(NSWorkspace.shared.frontmostApplication)
