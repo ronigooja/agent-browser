@@ -95,7 +95,11 @@ async function harness({windows = [], grant = true, privateAccess = false, ignor
   };
   const delays = [];
   const context = vm.createContext({browser, crypto: {randomUUID}, URL, Date: {now: () => now}, performance: {now: () => now},
-    setTimeout(_callback, delay) { delays.push(delay); return 1; }, clearTimeout() {}});
+    setTimeout(callback, delay) {
+      delays.push(delay);
+      if (delay === 40) { now += delay; Promise.resolve().then(callback); }
+      return 1;
+    }, clearTimeout() {}});
   vm.runInContext(readFileSync(join(__dirname, "../extension/shared/read-page.js"), "utf8"), context);
   vm.runInContext('if (typeof agentBrowserPageOperation !== "function") { globalThis.agentBrowserPageOperation = function agentBrowserPageOperation() {}; }', context);
   vm.runInContext(readFileSync(join(__dirname, "Web/background.js"), "utf8"), context);
@@ -245,6 +249,31 @@ test("front window trace is opt-in, strictly framed, and reports only bounded ch
   const blocked = await frontWindowHarness({grant: false});
   assert.deepEqual(await blocked.request({requestExtras: {trace_front_window: true}}),
     {status: "safari_window_blocked", reason: "permissions_unverified"});
+});
+
+test("front window only settles a missing URL on the same tab within the bounded read budget", async () => {
+  for (const [urls, expected, samples, replacement, pending] of [
+    [[undefined, "about:blank"], "safari_window_candidate", 2],
+    [["", "about:blank"], "safari_window_candidate", 2],
+    [[undefined], "safari_window_unconfirmed", 4],
+    [[url, "about:blank"], "safari_window_unconfirmed", 1],
+    [[undefined, "about:blank"], "safari_window_unconfirmed", 2, true],
+    [[undefined, "about:blank"], "safari_window_unconfirmed", 1, false, url],
+  ]) {
+    let reads = 0;
+    const browser = await frontWindowHarness({getAll: async ({populate}) => {
+      if (!populate) return [];
+      const committed = urls[Math.min(reads, urls.length - 1)];
+      const id = replacement && reads > 0 ? 2 : existing.id;
+      reads++;
+      return [{id: 10, type: "normal", incognito: false, focused: true,
+        tabs: [{...existing, id, windowId: 10, url: committed, pendingUrl: pending}]}];
+    }});
+    assert.equal((await browser.request()).status, expected);
+    assert.equal(reads, samples);
+    assert.equal(browser.windowCreates.length, 1);
+    assert.deepEqual(browser.updates, []);
+  }
 });
 
 test("qualification requires the exact bundled popup and grant, and yields only a one-shot fixture candidate", async () => {
