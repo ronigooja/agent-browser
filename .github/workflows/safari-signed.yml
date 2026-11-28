@@ -1,0 +1,76 @@
+name: Signed Safari companion
+
+on: workflow_dispatch
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    if: github.ref == 'refs/heads/main'
+    environment: safari-signing
+    runs-on: macos-15
+    timeout-minutes: 15
+    env:
+      SAFARI_TEAM: VJW97R9ZWQ
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Build and sign the companion and extension
+        shell: bash
+        env:
+          SAFARI_SIGNING_P12_BASE64: ${{ secrets.SAFARI_SIGNING_P12_BASE64 }}
+          SAFARI_SIGNING_P12_PASSWORD: ${{ secrets.SAFARI_SIGNING_P12_PASSWORD }}
+        run: |
+          if [[ -z "$SAFARI_SIGNING_P12_BASE64" || -z "$SAFARI_SIGNING_P12_PASSWORD" ]]; then
+            echo '::error::Configure SAFARI_SIGNING_P12_BASE64 and SAFARI_SIGNING_P12_PASSWORD first.'
+            exit 1
+          fi
+          umask 077
+          signing_dir=$(mktemp -d "$RUNNER_TEMP/safari-signing.XXXXXXXX")
+          keychain="$signing_dir/signing.keychain-db"
+          trap 'security delete-keychain "$keychain" >/dev/null 2>&1 || true; rm -rf -- "$signing_dir"' EXIT
+          keychain_password=$(openssl rand -hex 32)
+          printf '%s' "$SAFARI_SIGNING_P12_BASE64" | base64 -D > "$signing_dir/signing.p12"
+          unset SAFARI_SIGNING_P12_BASE64
+          security create-keychain -p "$keychain_password" "$keychain"
+          security set-keychain-settings -lut 1200 "$keychain"
+          security unlock-keychain -p "$keychain_password" "$keychain"
+          security list-keychains -d user -s "$keychain"
+          security import "$signing_dir/signing.p12" -k "$keychain" -P "$SAFARI_SIGNING_P12_PASSWORD" -T /usr/bin/codesign
+          rm "$signing_dir/signing.p12"
+          unset SAFARI_SIGNING_P12_PASSWORD
+          security set-key-partition-list -S apple-tool:,apple: -s -k "$keychain_password" "$keychain" >/dev/null
+          unset keychain_password
+          log="$RUNNER_TEMP/safari-signed-build.log"
+          if ! xcodebuild -project safari-background/AgentBrowserSafari.xcodeproj -scheme AgentBrowserSafari \
+            -configuration Release -destination 'generic/platform=macOS' -derivedDataPath "$RUNNER_TEMP/safari-signed" \
+            DEVELOPMENT_TEAM="$SAFARI_TEAM" CODE_SIGN_IDENTITY='Apple Development' \
+            ONLY_ACTIVE_ARCH=NO ARCHS='arm64 x86_64' build >"$log" 2>&1; then
+            tail -80 "$log"
+            exit 1
+          fi
+      - name: Verify signed bundles and package the app
+        shell: bash
+        run: |
+          app="$RUNNER_TEMP/safari-signed/Build/Products/Release/AgentBrowserSafari.app"
+          appex="$app/Contents/PlugIns/AgentBrowserSafariExtension.appex"
+          requirement="anchor apple generic and certificate leaf[subject.OU] = \"$SAFARI_TEAM\""
+          group="$SAFARI_TEAM.com.ronigooja.agentbrowser.safaribackground"
+          for bundle in "$app" "$appex"; do
+            codesign --verify --strict -R="$requirement" "$bundle"
+            [[ "$(/usr/libexec/PlistBuddy -c 'Print :AgentBrowserAppGroup' "$bundle/Contents/Info.plist")" == "$group" ]]
+            codesign -d --entitlements :- "$bundle" 2>/dev/null | python3 -c \
+              'import plistlib, sys; p = plistlib.load(sys.stdin.buffer); assert p.get("com.apple.security.app-sandbox") is True and p.get("com.apple.security.application-groups") == [sys.argv[1]]' "$group"
+          done
+          cmp extension/shared/read-page.js "$appex/Contents/Resources/read-page.js"
+          cmp safari-background/Web/background.js "$appex/Contents/Resources/background.js"
+          "$app/Contents/MacOS/AgentBrowserSafari" verify-gate
+          ditto -c -k --sequesterRsrc --keepParent "$app" "$RUNNER_TEMP/AgentBrowserSafari.zip"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: agent-browser-safari-signed-${{ github.sha }}
+          path: ${{ runner.temp }}/AgentBrowserSafari.zip
+          if-no-files-found: error
+          retention-days: 7

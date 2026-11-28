@@ -19,6 +19,8 @@ On Linux, run `node --test safari-background/background.test.js` and `python3 -m
 
 For live testing use a runner provisioned for signing both targets with the same Apple Development team: omit `CODE_SIGNING_ALLOWED=NO` and pass `DEVELOPMENT_TEAM=<team-id>`. Verify `codesign -d --entitlements :-` on the app and its `.appex`: both must be sandboxed and share `<team-id>.com.ronigooja.agentbrowser.safaribackground`. Verify the expanded group in both `Info.plist` files. Unsigned artifacts and unsigned-extension developer settings are not substitutes for the signed App Group. Registration and distribution/notarization are separate from compile/packaging checks.
 
+For a downloadable development build, configure the GitHub environment `safari-signing` to allow deployments from the `main` branch only. Add environment secrets `SAFARI_SIGNING_P12_BASE64` (base64 of a password-protected `.p12` containing an authorized `VJW97R9ZWQ` Apple Development certificate and private key) and `SAFARI_SIGNING_P12_PASSWORD`. Manually run [Signed Safari companion](../.github/workflows/safari-signed.yml) from `main`. It uploads only the verified app ZIP, retained for seven days. This is not a notarized public release; use the unsigned workflow for checks that do not require credentials.
+
 ## Explicit setup
 
 1. Place the signed app at `~/Applications/AgentBrowserSafari.app` (or configure its absolute binary path) and open that **app** once without arguments to register its embedded extension. This does not open Safari. Enable the extension only in the intended **named** Safari profile; turn off **Allow in Private Browsing**. Do not use a Safari web app or the unnamed default context. The operator, not a UUID or window order, identifies the named profile in Safari.
