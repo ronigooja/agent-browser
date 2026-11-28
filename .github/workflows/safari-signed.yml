@@ -62,7 +62,8 @@ jobs:
             codesign --verify --strict -R="$requirement" "$bundle"
             [[ "$(/usr/libexec/PlistBuddy -c 'Print :AgentBrowserAppGroup' "$bundle/Contents/Info.plist")" == "$group" ]]
             codesign -d --entitlements :- "$bundle" 2>/dev/null | python3 -c \
-              'import plistlib, sys; p = plistlib.load(sys.stdin.buffer); assert p.get("com.apple.security.app-sandbox") is True and p.get("com.apple.security.application-groups") == [sys.argv[1]]' "$group"
+              'import plistlib, sys; p = plistlib.loads(sys.stdin.buffer.read()); assert p.get("com.apple.security.app-sandbox") is True and p.get("com.apple.security.application-groups") == [sys.argv[1]]' "$group"
+            echo "Verified signature, sandbox, and App Group: $(basename "$bundle")"
           done
           cmp extension/shared/read-page.js "$appex/Contents/Resources/read-page.js"
           cmp safari-background/Web/background.js "$appex/Contents/Resources/background.js"
