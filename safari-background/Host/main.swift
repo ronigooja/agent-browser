@@ -38,6 +38,10 @@ func run(_ request: [String: Any], id: String) throws -> [String: Any] {
     catch { return response("binding_unavailable") }
     defer { close(binding.0) }
     guard let profile = binding.2.profile else { return response("profile_required") }
+    if profile == IPC.defaultProfile {
+        if qualification { return blocked(.armMissingOrInvalid) }
+        if frontWindow { return IPC.FrontWindowBlock.extensionNotFresh.response(id: id) }
+    }
     if frontWindow { return runFrontWindow(id: id, profile: profile, browser: browser, expires: expires, deadline: deadline, trace: traceFront) }
     let kind = payload["kind"] as? String ?? ""
     let mutation = qualification || operation == "open" || operation == "close" || operation == "tab" || operation == "front_open" ||
@@ -741,7 +745,7 @@ final class SetupWindow: NSObject, NSApplicationDelegate {
         title.font = .systemFont(ofSize: 24, weight: .semibold)
         status.font = .systemFont(ofSize: 15, weight: .semibold)
         let help = NSTextField(wrappingLabelWithString:
-            "Enable Agent Browser in the named Safari profile you want to use. Open a regular website, then use the Agent Browser toolbar button to request access and connect. Leave Private Browsing access off. If the popup cannot identify the profile, make sure the window belongs to a named, non-private profile.")
+            "Enable Agent Browser in the Safari profile you want to use. Open a regular website, then use the toolbar button to request access and connect. Leave Private Browsing access off. For Personal, keep a regular Safari window open. If its saved connection is unavailable, switch to a named profile, then reconnect Personal.")
         let settings = NSButton(title: "Open Safari Extension Settings", target: self, action: #selector(openSettings))
         settings.bezelStyle = .rounded
         feedback.textColor = .secondaryLabelColor
@@ -814,7 +818,14 @@ func verifySelection() -> Bool {
           state.apply("selection_replace", profile: second, expected: revision) == "selected", state.profile == second,
           state.apply("selection_replace", profile: first, expected: revision) == "stale_selection",
           state.apply("selection_clear", profile: second, expected: nil) == "disabled" else { return false }
-    return state.profile == nil
+    guard state.profile == nil,
+          state.apply("selection_connect", profile: IPC.defaultProfile, expected: nil) == "selected" else { return false }
+    let capability = UUID()
+    state.defaultCapability = capability
+    return state.allows(IPC.defaultProfile, defaultCapability: capability) &&
+        !state.allows(IPC.defaultProfile, defaultCapability: nil) &&
+        !state.allows(IPC.defaultProfile, defaultCapability: UUID()) &&
+        !state.allows(first, defaultCapability: capability)
 }
 
 let args = Array(CommandLine.arguments.dropFirst()).filter { !$0.hasPrefix("-psn_") }

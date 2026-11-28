@@ -80,7 +80,7 @@ async function harness({windows = [], grant = true, privateAccess = false, ignor
         browser.runtime.onMessage.fire("focus_window_loaded", sender, () => {});
       }
       return rows;
-    }, get: async () => window(), onFocusChanged, onCreated,
+    }, get: async () => window(), getCurrent: async () => window(), onFocusChanged, onCreated,
       create: async properties => {
         windowCreates.push(properties);
         if (qualificationThrows) throw Error("reply lost");
@@ -180,6 +180,37 @@ test("setup distinguishes missing profile evidence from native messaging failure
     }});
     assert.equal((await browser.popup("identify")).status, status);
   }
+});
+
+test("Personal uses a private binding credential only after opt-in in a regular window", async () => {
+  const profile = "00000000-0000-0000-0000-000000000001";
+  const messages = [];
+  const nativeMessage = async message => {
+    messages.push(message);
+    if (message.phase === "identify") return {status: "identified", profile};
+    if (message.phase === "selection_status") return {status: "identified"};
+    if (message.phase === "selection_connect") return {status: "connecting"};
+    if (message.phase === "pull") return {status: "empty", revision: binding};
+  };
+  const noWindow = await harness({initiallySelected: false, nativeMessage});
+  assert.equal((await noWindow.popup("enable")).status, "regular_window_required");
+  assert.deepEqual(messages.splice(0).map(x => x.phase), ["identify"]);
+
+  const browser = await harness({initiallySelected: false, nativeMessage, windows: windowWithTab()});
+  assert.equal((await browser.popup("identify")).status, "identified");
+  assert.equal(messages.find(x => x.phase === "selection_status").defaultCapability, undefined);
+  const enabled = await browser.popup("enable");
+  assert.equal(enabled.status, "connecting");
+  assert.equal(enabled.canArm, false);
+  assert.equal(enabled.defaultCapability, undefined);
+  await browser.poll();
+  const connect = messages.find(x => x.phase === "selection_connect"), pull = messages.find(x => x.phase === "pull");
+  assert.match(connect.defaultCapability, /^[0-9a-f-]{36}$/);
+  assert.equal(pull.defaultCapability, connect.defaultCapability);
+  assert.equal(pull.defaultContext, true);
+  assert.equal(pull.frontWindow, 0);
+  assert.equal((await browser.popup("arm_qualification")).status, "regular_window_required");
+  assert.equal(messages.some(x => x.phase === "arm_qualification"), false);
 });
 
 async function qualificationHarness(options) {

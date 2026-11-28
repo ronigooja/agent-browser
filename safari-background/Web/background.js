@@ -4,6 +4,7 @@ const app = "com.ronigooja.agentbrowser.safaribackground";
 const instance = crypto.randomUUID();
 const origins = ["http://*/*", "https://*/*"];
 const uuid = /^[\da-f]{8}(?:-[\da-f]{4}){3}-[\da-f]{12}$/i;
+const defaultProfile = "00000000-0000-0000-0000-000000000001";
 const requestID = /^[\da-f]{32}$/;
 const limit = 65536;
 const version = 4;
@@ -26,6 +27,7 @@ const pageWrites = new Set(["click", "scroll", "fill", "select", "press", "submi
 const refs = new Map(), tabs = new Map();
 const interval = 1000;
 let enabledProfile;
+let defaultCapability;
 let bindingRevision;
 let observeFocusPageLoad;
 let timer;
@@ -40,10 +42,21 @@ let lastCreatedWindow;
 let positiveWindowFocusEpoch = 0;
 
 const native = (phase, extra = {}) => browser.runtime.sendNativeMessage(app, {v: version, phase, instance, ...extra});
+const routed = (profile, phase, extra = {}) => native(phase, profile === defaultProfile ? {
+  ...extra, defaultContext: true, ...(defaultCapability ? {defaultCapability} : {}),
+} : extra);
 const expired = expires => Date.now() >= expires;
 const isID = id => Number.isSafeInteger(id) && id >= 0;
 const regular = tab => tab?.incognito === false && isID(tab.id) && isID(tab.windowId);
 const normal = window => window?.type === "normal" && window.incognito === false && isID(window.id);
+
+async function hasRegularWindow(current = false) {
+  try {
+    if (current) return normal(await browser.windows.getCurrent());
+    const windows = await browser.windows.getAll({populate: false});
+    return Array.isArray(windows) && windows.some(normal);
+  } catch (_) { return false; }
+}
 
 function httpURL(value) {
   if (typeof value !== "string" || value.length > 4096 || !/^https?:\/\//i.test(value) || /[\\\s\x00-\x1f\x7f]/u.test(value)) return null;
@@ -835,8 +848,12 @@ async function poll(profile) {
     return;
   }
   const setupReady = await siteAccessStatus() === "ok";
+  if (profile === defaultProfile && (!defaultCapability || !await hasRegularWindow())) {
+    bufferedImage = undefined;
+    return;
+  }
   if (profile !== enabledProfile || selection !== selectionEpoch) return;
-  const grant = await native("pull", {selectedProfile: profile, frontWindow: 3, setupReady});
+  const grant = await routed(profile, "pull", {selectedProfile: profile, frontWindow: profile === defaultProfile ? 0 : 3, setupReady});
   if (selection !== selectionEpoch) return;
   if (grant?.status === "wrong_profile") { configure(undefined); return; }
   if (!["empty", "claimed"].includes(grant?.status) || typeof grant.revision !== "string" || !uuid.test(grant.revision)) return;
@@ -865,7 +882,7 @@ async function poll(profile) {
     result = {status: uncertainStatus(request.operation, request.payload) ?? "disconnected"};
     if (request.operation === "front_open_restore" && request.trace_front_window === true) result.trace_stage = "selection_changed";
   }
-  await native("result", {selectedProfile: profile, id: request.id,
+  await routed(profile, "result", {selectedProfile: profile, id: request.id,
     answer: bound({v: version, id: request.id, ...result}, request.operation)});
 }
 
@@ -895,7 +912,10 @@ function configure(profile) {
   schedule(0);
 }
 
-const ready = browser.storage.local.get("enabledProfile").then(value => configure(value.enabledProfile));
+const ready = browser.storage.local.get(["enabledProfile", "defaultCapability"]).then(value => {
+  if (typeof value.defaultCapability === "string" && uuid.test(value.defaultCapability)) defaultCapability = value.defaultCapability;
+  configure(value.enabledProfile === defaultProfile && !defaultCapability ? undefined : value.enabledProfile);
+});
 ready.catch(() => {});
 async function setup(command, revision) {
   // Local storage is a wake-up hint only. The native binding authorizes requests.
@@ -906,12 +926,17 @@ async function setup(command, revision) {
   if (identity?.status !== "identified") return {status: "native_connection_unavailable"};
   if (typeof identity.profile !== "string" || !uuid.test(identity.profile)) return {status: "safari_profile_not_uuid"};
   const profile = identity.profile.toLowerCase();
+  if (profile === defaultProfile && (browser.extension?.inIncognitoContext !== false || !await hasRegularWindow(true))) {
+    return {status: "regular_window_required"};
+  }
   if (command === "disable") {
     if (browser.extension?.inIncognitoContext !== false) return {status: "private_access_unavailable"};
-    const result = await native("selection_clear");
+    const result = await routed(profile, "selection_clear");
     if (result?.status === "disabled") {
       configure(undefined);
-      try { await browser.storage.local.remove("enabledProfile"); } catch (_) { /* No native binding remains. */ }
+      if (profile === defaultProfile) defaultCapability = undefined;
+      try { await browser.storage.local.remove(profile === defaultProfile ? ["enabledProfile", "defaultCapability"] : "enabledProfile"); }
+      catch (_) { /* No native binding remains. */ }
     }
     return result ?? {status: "binding_unavailable"};
   }
@@ -919,10 +944,11 @@ async function setup(command, revision) {
   const permission = privateStatus === "ok" ? await siteAccessStatus() : privateStatus;
   if (permission !== "ok") {
     if (command !== "identify" || browser.extension?.inIncognitoContext !== false) return {status: permission};
-    const current = await native("selection_status").catch(() => null);
+    const current = await routed(profile, "selection_status").catch(() => null);
     return {status: permission, canDisconnect: ["enabled", "connecting"].includes(current?.status)};
   }
   if (command === "arm_qualification") {
+    if (profile === defaultProfile) return {status: "regular_window_required"};
     if (enabledProfile !== profile) return {status: "qualification_not_enabled"};
     const status = await permissionsStatus();
     if (status !== "ok") return {status};
@@ -938,14 +964,20 @@ async function setup(command, revision) {
     return {status: "qualification_armed", profile};
   }
   const phase = command === "replace" ? "selection_replace" : command === "enable" ? "selection_connect" : "selection_status";
-  const result = await native(phase, command === "replace" ? {revision} : {});
+  if (profile === defaultProfile && command !== "identify" && !defaultCapability) {
+    const capability = crypto.randomUUID();
+    try { await browser.storage.local.set({defaultCapability: capability}); }
+    catch (_) { return {status: "default_binding_unavailable"}; }
+    defaultCapability = capability;
+  }
+  const result = await routed(profile, phase, command === "replace" ? {revision} : {});
   if (["connecting", "enabled"].includes(result?.status)) {
     configure(profile);
     try { await browser.storage.local.set({enabledProfile: profile}); } catch (_) { /* The active instance can still connect. */ }
   } else if (["identified", "replacement_required"].includes(result?.status) && enabledProfile === profile) {
     configure(undefined);
   }
-  return result ?? {status: "binding_unavailable"};
+  return result ? {...result, canArm: profile !== defaultProfile} : {status: "binding_unavailable"};
 }
 
 // Only the bundled popup controls setup. The bundled placement page can report its own load.

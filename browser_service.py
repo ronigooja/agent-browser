@@ -19,7 +19,7 @@ BLOCKERS = {
     "extension_ambiguous": "More than one browser extension context is connected. Ask the user to identify the intended context; do not read or open a page.",
     "permission_required": "Ask the user to enable website access for all sites once in the browser's extension settings, then check the connection. Do not request a per-site grant.",
     "background_unavailable": "The browser has no verified way to open this page in the background. No foreground fallback was attempted.",
-    "profile_required": "Open the Agent Browser toolbar popup on a regular website in the intended named Safari profile and choose Connect this profile.",
+    "profile_required": "Open the Agent Browser toolbar popup on a regular website in the intended Safari profile and choose Connect this profile.",
     "binding_unavailable": "Open the signed AgentBrowserSafari app to check the connection. No browser operation was sent.",
     "private_access_enabled_or_unverified": "Disable the Safari extension's access to Private Browsing and check again. No page was accessed.",
     "busy": "Another request is already using this browser context. No new operation was sent.",

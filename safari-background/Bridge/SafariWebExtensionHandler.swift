@@ -6,17 +6,37 @@ final class SafariWebExtensionHandler: NSObject, NSExtensionRequestHandling {
         let details = (context.inputItems.first as? NSExtensionItem)?.userInfo
         let response: [String: Any]
         do {
-            guard let profileValue = details?[SFExtensionProfileKey] else { throw IPCError("safari_profile_missing") }
-            guard let profile = profileValue as? UUID else { throw IPCError("safari_profile_not_uuid") }
             guard let message = details?[SFExtensionMessageKey] as? [String: Any],
                   let nonce = message["instance"] as? String, let instance = UUID(uuidString: nonce),
                   let phase = message["phase"] as? String else { throw IPCError("invalid_request") }
             guard IPC.integer(message["v"]) == IPC.version else { throw IPCError("protocol_mismatch") }
+            let profile: UUID
+            let capability: UUID?
+            if let value = details?[SFExtensionProfileKey] {
+                guard let supplied = value as? UUID, supplied != IPC.defaultProfile else { throw IPCError("safari_profile_not_uuid") }
+                guard message["defaultContext"] == nil, message["defaultCapability"] == nil else { throw IPCError("wrong_profile") }
+                profile = supplied
+                capability = nil
+            } else {
+                // Personal was observed without a profile key. Absence only selects the
+                // compatibility path; it does not authorize an anonymous mailbox claim.
+                profile = IPC.defaultProfile
+                capability = (message["defaultCapability"] as? String).flatMap(UUID.init(uuidString:))
+                guard phase == "identify" || message["defaultContext"] as? Bool == true else { throw IPCError("safari_profile_missing") }
+                if message["defaultCapability"] != nil, capability == nil { throw IPCError("invalid_request") }
+            }
             let sender = IPC.Binding(profile: profile, instance: instance)
             if phase == "identify" {
                 response = ["status": "identified", "profile": profile.uuidString]
             } else if ["selection_status", "selection_connect", "selection_replace", "selection_clear"].contains(phase) {
                 var keys: Set<String> = ["v", "phase", "instance"]
+                if profile == IPC.defaultProfile {
+                    keys.insert("defaultContext")
+                    if capability != nil { keys.insert("defaultCapability") }
+                    if ["selection_connect", "selection_replace"].contains(phase), capability == nil {
+                        throw IPCError("default_binding_unavailable")
+                    }
+                }
                 var expected: UUID?
                 if phase == "selection_replace" {
                     keys.insert("revision")
@@ -24,11 +44,12 @@ final class SafariWebExtensionHandler: NSObject, NSExtensionRequestHandling {
                     guard expected != nil else { throw IPCError("invalid_request") }
                 }
                 guard Set(message.keys) == keys else { throw IPCError("invalid_request") }
-                do { response = try IPC.selection(phase, sender: sender, expected: expected) }
+                do { response = try IPC.selection(phase, sender: sender, expected: expected, capability: capability) }
                 catch let error as IPCError where error.status == "busy" { throw IPCError("selection_busy") }
+                catch let error as IPCError where error.status == "default_binding_unavailable" { throw error }
                 catch { throw IPCError("binding_unavailable") }
             } else {
-                response = try exchange(phase, message: message, sender: sender)
+                response = try exchange(phase, message: message, sender: sender, capability: capability)
             }
         } catch let error as IPCError {
             response = ["status": error.status]
@@ -40,13 +61,16 @@ final class SafariWebExtensionHandler: NSObject, NSExtensionRequestHandling {
         context.completeRequest(returningItems: [item], completionHandler: nil)
     }
 
-    private func exchange(_ phase: String, message: [String: Any], sender: IPC.Binding) throws -> [String: Any] {
+    private func exchange(_ phase: String, message: [String: Any], sender: IPC.Binding, capability: UUID?) throws -> [String: Any] {
         guard ["pull", "result", "arm_qualification", "check_front_window"].contains(phase) else { throw IPCError("invalid_request") }
         guard let selected = (message["selectedProfile"] as? String).flatMap(UUID.init(uuidString:)),
               selected == sender.profile else { throw IPCError("wrong_profile") }
         let (selectionLock, _, selection) = try IPC.lockedSelection()
         defer { close(selectionLock) }
-        guard selection.profile == sender.profile, let revision = selection.revision else { throw IPCError("wrong_profile") }
+        guard selection.allows(sender.profile, defaultCapability: capability), let revision = selection.revision else { throw IPCError("wrong_profile") }
+        if sender.profile == IPC.defaultProfile {
+            guard phase == "pull" || phase == "result" else { throw IPCError("invalid_request") }
+        }
         let root = try IPC.root(sender.profile)
         if phase == "check_front_window" { return try checkFrontWindow(message, root: root, sender: sender) }
         return try IPC.access(root) { state, update in
@@ -66,7 +90,7 @@ final class SafariWebExtensionHandler: NSObject, NSExtensionRequestHandling {
                 // Retain an expired special lease until its host can classify dispatch.
                 if let lease = state.lease, lease.qualificationArmID == nil, lease.frontGate == nil, lease.expires <= now { state.lease = nil; update = true }
                 if let arm = state.qualificationArm, arm.expires <= now { state.qualificationArm = nil; update = true }
-                // Only the browser-verified profile chooses a directory. No message can select a profile.
+                // The native sender route (and, for Personal, its binding credential) selects the mailbox.
                 state.presence = IPC.Presence(sender: sender, received: now, frontWindowVersion: IPC.integer(message["frontWindow"]),
                                               setupReady: message["setupReady"] as? Bool == true)
                 update = true
@@ -74,6 +98,9 @@ final class SafariWebExtensionHandler: NSObject, NSExtensionRequestHandling {
                     return ["status": "empty", "revision": revision.uuidString]
                 }
                 let request = try IPC.object(lease.request)
+                if sender.profile == IPC.defaultProfile, ["qualify_window", "front_open_restore"].contains(request["operation"] as? String ?? "") {
+                    throw IPCError("invalid_request")
+                }
                 state.lease = lease // Commit before releasing the grant.
                 var grant: [String: Any] = ["status": "claimed", "revision": revision.uuidString, "profile": sender.profile.uuidString,
                                             "instance": sender.instance.uuidString, "request": request]

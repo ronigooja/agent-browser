@@ -10,6 +10,8 @@ enum IPC {
     static let stateLimit = 262_144
     static let operations: Set<String> = ["status", "find", "open", "read", "close", "list", "page", "tab", "front_open", "front_open_restore", "capture", "capture_chunk", "qualify_window", "qualify_window_diagnose"]
     static let qualificationLifetime: Int64 = 120_000
+    // Internal mailbox discriminator, never accepted as a Safari-supplied profile ID.
+    static let defaultProfile = UUID(uuid: (0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1))
     static let pageMutations: Set<String> = ["click", "scroll", "fill", "select", "press", "submit"]
     static var now: Int64 { Int64(Date().timeIntervalSince1970 * 1000) }
 
@@ -212,6 +214,11 @@ enum IPC {
     struct Selection: Codable {
         var profile: UUID? = nil
         var revision: UUID? = nil
+        var defaultCapability: UUID? = nil
+
+        func allows(_ sender: UUID, defaultCapability supplied: UUID?) -> Bool {
+            profile == sender && (sender != IPC.defaultProfile || (supplied != nil && defaultCapability == supplied))
+        }
 
         // The caller supplies Safari's authenticated sender, never a profile from the popup message.
         mutating func apply(_ phase: String, profile sender: UUID, expected: UUID?) -> String {
@@ -229,6 +236,7 @@ enum IPC {
                 profile = sender
             }
             revision = UUID()
+            defaultCapability = nil
             return profile == nil ? "disabled" : "selected"
         }
     }
@@ -241,7 +249,8 @@ enum IPC {
         do {
             let data = try readPrivateFile(path, limit: 1024)
             let state = try data.map { try JSONDecoder().decode(Selection.self, from: $0) } ?? Selection()
-            guard state.profile == nil || state.revision != nil else { throw IPCError("binding_unavailable") }
+            guard state.profile == nil || state.revision != nil,
+                  (state.profile == defaultProfile) == (state.defaultCapability != nil) else { throw IPCError("binding_unavailable") }
             return (fd, path, state)
         } catch {
             close(fd)
@@ -249,12 +258,19 @@ enum IPC {
         }
     }
 
-    static func selection(_ phase: String, sender: Binding, expected: UUID?) throws -> [String: Any] {
+    static func selection(_ phase: String, sender: Binding, expected: UUID?, capability: UUID?) throws -> [String: Any] {
         let (fd, path, initial) = try lockedSelection(exclusive: phase != "selection_status")
         defer { close(fd) }
+        if sender.profile == defaultProfile, initial.profile == defaultProfile, !initial.allows(sender.profile, defaultCapability: capability) {
+            throw IPCError("default_binding_unavailable")
+        }
         var selection = initial
         var status = selection.apply(phase, profile: sender.profile, expected: expected)
         if selection.revision != initial.revision {
+            if selection.profile == defaultProfile {
+                guard let capability else { throw IPCError("default_binding_unavailable") }
+                selection.defaultCapability = capability
+            }
             func resetMailbox(_ profile: UUID) throws {
                 let root = try root(profile)
                 try access(root) { state, update in

@@ -27,6 +27,8 @@ const MESSAGES = new Map(Object.entries({
   private_access_unavailable: "Private access could not be checked",
   safari_profile_missing: "Safari did not provide a profile",
   safari_profile_not_uuid: "Safari returned an invalid profile",
+  regular_window_required: "Open a regular Safari window",
+  default_binding_unavailable: "Saved default connection unavailable",
   native_connection_unavailable: "Cannot reach the Safari companion",
   setup_unavailable: "Setup unavailable",
   binding_unavailable: "Profile connection unavailable",
@@ -39,6 +41,7 @@ const POLLING_STATUSES = ["connecting", "selection_busy"];
 
 let status = null;
 let canDisconnect = false;
+let canArm = true;
 let revision = null; // opaque, only sent back with replace; never displayed
 let confirmedRevision = null;
 let busy = false;
@@ -62,7 +65,7 @@ function updateControls() {
   actions.hidden = [grant, enable, check, replace, confirmReplace, cancelReplace].every(button => button.hidden);
   disable.hidden = !canDisconnect;
   disable.disabled = busy;
-  arm.hidden = status !== "enabled";
+  arm.hidden = status !== "enabled" || !canArm;
   arm.disabled = busy;
   options.hidden = disable.hidden && arm.hidden;
   state.textContent = confirming ? "Replace the connected profile?" : (MESSAGES.get(status) ?? "Checking connection…");
@@ -72,6 +75,7 @@ function show(result) {
   clearTimeout(pollTimer);
   status = MESSAGES.has(result?.status) ? result.status : "setup_unavailable";
   canDisconnect = result?.canDisconnect === true || ["enabled", "connecting", "qualification_armed"].includes(status);
+  canArm = result?.canArm !== false;
   revision = status === "replacement_required" && typeof result.revision === "string" ? result.revision : null;
   if (status !== "replacement_required" || revision !== confirmedRevision) confirming = false;
 
@@ -170,7 +174,7 @@ disable.addEventListener("click", event => {
 });
 
 arm.addEventListener("click", event => {
-  if (event.isTrusted && status === "enabled") run("arm_qualification");
+  if (event.isTrusted && !arm.hidden) run("arm_qualification");
 });
 
 refresh(true);
