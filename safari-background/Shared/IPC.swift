@@ -94,7 +94,7 @@ enum IPC {
               ["create_rejected", "snapshot_rejected", "postcheck_failed", "candidate",
                "postcheck_error", "selection_changed"].contains(stage) else { return [:] }
         var trace: [String: Any] = ["trace_stage": stage]
-        if let checks = integer(answer["trace_checks"]), (0...16383).contains(checks) {
+        if let checks = integer(answer["trace_checks"]), (0...262143).contains(checks) {
             trace["trace_checks"] = checks
         }
         return trace

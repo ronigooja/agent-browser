@@ -234,7 +234,7 @@ test("front window trace is opt-in, strictly framed, and reports only bounded ch
   const failed = await frontWindowHarness({qualificationEvent: "other_window"});
   assert.deepEqual(await failed.request({requestExtras: {trace_front_window: true}}),
     {status: "safari_window_unconfirmed", trace_stage: "postcheck_failed", trace_checks: 256});
-  for (const [qualificationEvent, bit] of [["inactive", 2048], ["redirect", 4096], ["pending", 8192]]) {
+  for (const [qualificationEvent, bit] of [["inactive", 2048], ["redirect", 4096 | (3 << 14)], ["pending", 8192]]) {
     const failedTab = await frontWindowHarness({qualificationEvent});
     assert.deepEqual(await failedTab.request({requestExtras: {trace_front_window: true}}),
       {status: "safari_window_unconfirmed", trace_stage: "postcheck_failed", trace_checks: bit});
@@ -252,13 +252,14 @@ test("front window trace is opt-in, strictly framed, and reports only bounded ch
 });
 
 test("front window only settles a missing URL on the same tab within the bounded read budget", async () => {
-  for (const [urls, expected, samples, replacement, pending] of [
-    [[undefined, "about:blank"], "safari_window_candidate", 2],
-    [["", "about:blank"], "safari_window_candidate", 2],
-    [[undefined], "safari_window_unconfirmed", 4],
-    [[url, "about:blank"], "safari_window_unconfirmed", 1],
-    [[undefined, "about:blank"], "safari_window_unconfirmed", 2, true],
-    [[undefined, "about:blank"], "safari_window_unconfirmed", 1, false, url],
+  for (const [urls, expected, samples, bits, replacement, pending] of [
+    [[undefined, "about:blank"], "safari_window_candidate", 2, 1 << 16],
+    [["", "about:blank"], "safari_window_candidate", 2, 1 << 16],
+    [[undefined], "safari_window_unconfirmed", 4, 4096 | (1 << 14) | (3 << 16)],
+    [[""], "safari_window_unconfirmed", 4, 4096 | (2 << 14) | (3 << 16)],
+    [[url, "about:blank"], "safari_window_unconfirmed", 1, 4096 | (3 << 14)],
+    [[undefined, "about:blank"], "safari_window_unconfirmed", 2, undefined, true],
+    [[undefined, "about:blank"], "safari_window_unconfirmed", 1, 4096 | (1 << 14), false, url],
   ]) {
     let reads = 0;
     const browser = await frontWindowHarness({getAll: async ({populate}) => {
@@ -269,7 +270,9 @@ test("front window only settles a missing URL on the same tab within the bounded
       return [{id: 10, type: "normal", incognito: false, focused: true,
         tabs: [{...existing, id, windowId: 10, url: committed, pendingUrl: pending}]}];
     }});
-    assert.equal((await browser.request()).status, expected);
+    const reply = await browser.request({requestExtras: {trace_front_window: true}});
+    assert.equal(reply.status, expected);
+    assert.equal(reply.trace_checks, bits);
     assert.equal(reads, samples);
     assert.equal(browser.windowCreates.length, 1);
     assert.deepEqual(browser.updates, []);

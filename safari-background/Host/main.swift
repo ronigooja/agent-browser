@@ -267,6 +267,12 @@ func runFrontWindow(id: String, profile: UUID, browser: NSRunningApplication?, e
                 return process == binding.original ? "original" : "other"
             }
             var record = extensionTrace
+            if let checks = IPC.integer(record["trace_checks"]) {
+                record["trace_checks"] = checks & 0x3fff
+                record["url_rechecks"] = checks >> 16
+                let urlState = ["not_reported", "missing", "empty", "other"]
+                record["url_state"] = urlState[Int((checks >> 14) & 3)]
+            }
             record["host_stage"] = traceStage
             record["activations"] = observed.activations.map(category)
             record["activations_truncated"] = observed.truncated
