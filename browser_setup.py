@@ -202,9 +202,9 @@ class Setup:
             return dict(blocker(browser, reply), next_action="check")
         if browser == "safari":
             if state == "extension_required":
-                instructions = "Open the signed AgentBrowserSafari app and choose Open Safari Extension Settings. Enable Agent Browser only in the intended Safari profile and leave Private Browsing access off. On a regular website in that profile, use the Agent Browser toolbar popup to connect."
+                instructions = "Open the signed AgentBrowserSafari app and choose Open Safari Extension Settings. Enable Agent Browser in the intended Safari profile. On a website in that profile, use the Agent Browser toolbar popup to connect."
             elif state in ("profile_required", "permission_required", "extension_pending", "extension_disconnected", "timeout", "private_access_enabled_or_unverified"):
-                instructions = "In the intended Safari profile open a regular website, not the Start Page, then click the Agent Browser toolbar button. Follow the popup guidance and check the connection again when it shows Connected. Do not reinstall for a temporary disconnection."
+                instructions = "In the intended Safari profile open a website, not the Start Page, then click the Agent Browser toolbar button. Follow the popup guidance and check the connection again when it shows Connected. Do not reinstall for a temporary disconnection."
             else:
                 return dict(blocker(browser, reply), next_action="check")
             return result(state, browser, "Use the signed production companion.", instructions=instructions, next_action="check")

@@ -50,11 +50,13 @@ const isID = id => Number.isSafeInteger(id) && id >= 0;
 const regular = tab => tab?.incognito === false && isID(tab.id) && isID(tab.windowId);
 const normal = window => window?.type === "normal" && window.incognito === false && isID(window.id);
 
-async function hasRegularWindow(current = false) {
+async function hasBrowserWindow(current = false) {
   try {
-    if (current) return normal(await browser.windows.getCurrent());
+    const allowPrivate = await privateAllowed();
+    const eligible = window => normal(window) || (allowPrivate && browserWindow(window, true));
+    if (current) return eligible(await browser.windows.getCurrent());
     const windows = await browser.windows.getAll({populate: false});
-    return Array.isArray(windows) && windows.some(normal);
+    return Array.isArray(windows) && windows.some(eligible);
   } catch (_) { return false; }
 }
 
@@ -74,7 +76,9 @@ function validPayload(operation, data) {
   const selector = value => typeof value === "string" && value.length > 0 && value.length <= 2000;
   const pinned = () => ref(data.ref) && !!httpURL(data.expected_url);
   if (operation === "status" || operation === "list" || operation === "qualify_window" || operation === "front_open_restore") return only();
-  if (operation === "find" || operation === "open" || operation === "front_open") return only("url") && !!httpURL(data.url);
+  if (operation === "find") return only("url", "include_private") && !!httpURL(data.url) &&
+    (!("include_private" in data) || data.include_private === true);
+  if (operation === "open" || operation === "front_open") return only("url") && !!httpURL(data.url);
   if (operation === "tab") return pinned() && only("ref", "expected_url", "kind", "url") &&
     ["navigate", "activate", "close"].includes(data.kind) && (data.kind === "navigate" ? !!httpURL(data.url) : !("url" in data));
   if (operation === "capture") return pinned() && only("ref", "expected_url", "selector") &&
@@ -105,19 +109,13 @@ async function setupStatus() {
 }
 
 async function permissionsStatus() {
-  // Manifest incognito:not_allowed is not supported in Safari. Demand a positive runtime answer.
-  const privateStatus = await privateAccessStatus();
-  if (privateStatus !== "ok") return "private_access_enabled_or_unverified";
   return siteAccessStatus();
 }
 
-async function privateAccessStatus() {
-  if (browser.extension?.inIncognitoContext === true) return "private_access_enabled";
-  if (browser.extension?.inIncognitoContext !== false) return "private_access_unavailable";
+async function privateAllowed() {
   try {
-    const allowed = await browser.extension?.isAllowedIncognitoAccess?.();
-    return allowed === false ? "ok" : allowed === true ? "private_access_enabled" : "private_access_unavailable";
-  } catch (_) { return "private_access_unavailable"; }
+    return await browser.extension?.isAllowedIncognitoAccess?.() === true;
+  } catch (_) { return false; }
 }
 
 async function siteAccessStatus() {
@@ -167,33 +165,37 @@ browser.tabs?.onUpdated?.addListener((tabId, changes) => {
 
 const titleOf = tab => typeof tab.title === "string" ? tab.title.slice(0, 500) : "";
 
+const browserWindow = (window, incognito) => window?.type === "normal" && window.incognito === incognito && isID(window.id);
+const windowTab = (tab, window) => tab?.incognito === window.incognito && isID(tab.id) && tab.windowId === window.id;
+
 function describe(tab, url) {
   let entry = tabs.get(tab.id);
-  if (entry && entry.window !== tab.windowId) { forget(tab.id); entry = undefined; }
+  if (entry && (entry.window !== tab.windowId || entry.incognito !== tab.incognito)) { forget(tab.id); entry = undefined; }
   if (!entry) {
     if (tabs.size >= 256) return null;
-    entry = {id: tab.id, window: tab.windowId, ref: `${instance}.${crypto.randomUUID()}`, navigation: 0};
+    entry = {id: tab.id, window: tab.windowId, incognito: tab.incognito, ref: `${instance}.${crypto.randomUUID()}`, navigation: 0};
     tabs.set(tab.id, entry);
     refs.set(entry.ref, entry);
   }
-  return {ref: entry.ref, url: url.href, title: titleOf(tab)};
+  return {ref: entry.ref, url: url.href, title: titleOf(tab), ...(entry.incognito ? {private: true} : {})};
 }
 
-async function inventory() {
+async function inventory(includePrivate = false) {
   const windows = await browser.windows.getAll({populate: true});
   if (!Array.isArray(windows) || windows.length > 32) return null;
-  const eligible = windows.filter(normal);
+  const allowPrivate = includePrivate && await privateAllowed();
+  const eligible = windows.filter(window => normal(window) || (allowPrivate && browserWindow(window, true)));
   if (eligible.some(window => !Array.isArray(window.tabs)) ||
       eligible.reduce((n, window) => n + window.tabs.length, 0) > 256) return null;
   return eligible;
 }
 
 async function currentTab(entry) {
-  if (refs.get(entry.ref) !== entry) return null;
+  if (refs.get(entry.ref) !== entry || (entry.incognito && !await privateAllowed())) return null;
   // Check the known window and current tab in the same snapshot.
   const window = await browser.windows.get(entry.window, {populate: true}).catch(() => null);
-  if (refs.get(entry.ref) !== entry || !normal(window) || window.id !== entry.window || !Array.isArray(window.tabs)) return null;
-  const tab = window.tabs.find(tab => regular(tab) && tab.id === entry.id && tab.windowId === entry.window);
+  if (refs.get(entry.ref) !== entry || !browserWindow(window, entry.incognito) || window.id !== entry.window || !Array.isArray(window.tabs)) return null;
+  const tab = window.tabs.find(tab => windowTab(tab, window) && tab.id === entry.id);
   return tab ? {...tab, windowFocused: window.focused,
     windowActiveCount: window.tabs.filter(item => item.active === true).length} : null;
 }
@@ -331,7 +333,7 @@ const inlineImageFits = (image, metadata) => image.length <= imageChunkSize && w
 
 async function listTabs(expires) {
   const selection = selectionEpoch;
-  const windows = await inventory();
+  const windows = await inventory(true);
   if (!windows) return {status: "window_snapshot_unavailable"};
   if (await setupStatus() !== "ok" || selection !== selectionEpoch) return {status: "disconnected"};
   if (expired(expires)) return {status: "timeout"};
@@ -340,11 +342,12 @@ async function listTabs(expires) {
   for (const window of windows) {
     for (const tab of window.tabs) {
       const url = httpURL(tab.url);
-      if (!regular(tab) || tab.windowId !== window.id || !url || tab.pendingUrl !== undefined ||
+      if (!windowTab(tab, window) || !url || tab.pendingUrl !== undefined ||
           tab.status === "loading" || tab.discarded === true || typeof tab.active !== "boolean" || seen.has(tab.id)) continue;
       seen.add(tab.id);
       if (result.length === 32) { truncated = true; continue; }
-      const item = {ref: refPlaceholder, url: url.href, title: titleOf(tab), active: tab.active, window_id: window.id};
+      const item = {ref: refPlaceholder, url: url.href, title: titleOf(tab), active: tab.active, window_id: window.id,
+        ...(window.incognito ? {private: true} : {})};
       if (wireSize([...result, item]) > limit - 256) { truncated = true; continue; }
       const description = describe(tab, url);
       if (!description) { truncated = true; continue; }
@@ -474,7 +477,7 @@ async function capture(data, expires) {
     const result = {status: "ok", final_url: pin.expected, ...(selector === undefined ? {} : {crop})};
     if (inlineImageFits(image, result)) return {...result, image};
     const image_ref = crypto.randomUUID().replace(/-/g, "");
-    bufferedImage = {ref: image_ref, profile: enabledProfile, image, offset: 0, expires: Date.now() + imageLifetime};
+    bufferedImage = {ref: image_ref, profile: enabledProfile, tab: pin.entry, image, offset: 0, expires: Date.now() + imageLifetime};
     return {...result, image_ref, image_length: image.length};
   } catch (_) { return {status: "read_unavailable"}; }
 }
@@ -484,9 +487,13 @@ function liveImage() {
   return bufferedImage;
 }
 
-function captureChunk({image_ref, offset}) {
+async function captureChunk({image_ref, offset}) {
   const buffer = liveImage();
   if (!buffer || buffer.ref !== image_ref || buffer.offset !== offset) return {status: "read_unavailable"};
+  if (buffer.tab.incognito && (!await currentTab(buffer.tab) || liveImage() !== buffer || buffer.offset !== offset)) {
+    if (bufferedImage === buffer) bufferedImage = undefined;
+    return {status: "read_unavailable"};
+  }
   const next_offset = Math.min(offset + imageChunkSize, buffer.image.length);
   const data = buffer.image.slice(offset, next_offset);
   buffer.offset = next_offset;
@@ -510,10 +517,10 @@ async function read(data, expires) {
   return {...result, final_url: expected};
 }
 
-async function findOpen(operation, {url}, expires) {
+async function findOpen(operation, {url, include_private}, expires) {
   const selection = selectionEpoch;
   const target = httpURL(url);
-  const windows = await inventory();
+  const windows = await inventory(operation === "find" && include_private === true);
   if (!windows) return {status: "window_snapshot_unavailable"};
   if (selection !== selectionEpoch) return {status: "disconnected"};
   if (expired(expires)) return {status: "timeout"};
@@ -521,7 +528,7 @@ async function findOpen(operation, {url}, expires) {
   let unknownTab = false;
   for (const window of windows) {
     for (const tab of window.tabs) {
-      if (!regular(tab) || tab.windowId !== window.id) { unknownTab = true; continue; }
+      if (!windowTab(tab, window)) { unknownTab = true; continue; }
       if (typeof (tab.pendingUrl ?? tab.url) !== "string" || !(tab.pendingUrl ?? tab.url)) unknownTab = true;
       const actual = observed(tab);
       if (!actual || (operation === "find" ? actual.origin !== target.origin || actual.pathname !== target.pathname : actual.href !== target.href)) continue;
@@ -591,7 +598,7 @@ async function frontOpen({url}, expires) {
   const windows = await inventory();
   if (!windows) return {status: "window_snapshot_unavailable"};
   if (!windows.length) return {status: "no_regular_window"};
-  const matching = windows.flatMap(window => window.tabs).filter(tab => observed(tab)?.href === target.href);
+  const matching = windows.flatMap(window => window.tabs.filter(tab => windowTab(tab, window))).filter(tab => observed(tab)?.href === target.href);
   if (matching.length > 1) return {status: "tab_ambiguous"};
   if (matching.length === 1) {
     if (await setupStatus() !== "ok" || selection !== selectionEpoch) return {status: "disconnected"};
@@ -843,12 +850,8 @@ function bound(answer, operation) {
 
 async function poll(profile) {
   const selection = selectionEpoch;
-  if (await privateAccessStatus() !== "ok") {
-    bufferedImage = undefined;
-    return;
-  }
   const setupReady = await siteAccessStatus() === "ok";
-  if (profile === defaultProfile && (!defaultCapability || !await hasRegularWindow())) {
+  if (profile === defaultProfile && (!defaultCapability || !await hasBrowserWindow())) {
     bufferedImage = undefined;
     return;
   }
@@ -926,11 +929,10 @@ async function setup(command, revision) {
   if (identity?.status !== "identified") return {status: "native_connection_unavailable"};
   if (typeof identity.profile !== "string" || !uuid.test(identity.profile)) return {status: "safari_profile_not_uuid"};
   const profile = identity.profile.toLowerCase();
-  if (profile === defaultProfile && (browser.extension?.inIncognitoContext !== false || !await hasRegularWindow(true))) {
+  if (profile === defaultProfile && !await hasBrowserWindow(true)) {
     return {status: "regular_window_required"};
   }
   if (command === "disable") {
-    if (browser.extension?.inIncognitoContext !== false) return {status: "private_access_unavailable"};
     const result = await routed(profile, "selection_clear");
     if (result?.status === "disabled") {
       configure(undefined);
@@ -940,10 +942,9 @@ async function setup(command, revision) {
     }
     return result ?? {status: "binding_unavailable"};
   }
-  const privateStatus = await privateAccessStatus();
-  const permission = privateStatus === "ok" ? await siteAccessStatus() : privateStatus;
+  const permission = await siteAccessStatus();
   if (permission !== "ok") {
-    if (command !== "identify" || browser.extension?.inIncognitoContext !== false) return {status: permission};
+    if (command !== "identify") return {status: permission};
     const current = await routed(profile, "selection_status").catch(() => null);
     return {status: permission, canDisconnect: ["enabled", "connecting"].includes(current?.status)};
   }

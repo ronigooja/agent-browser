@@ -23,11 +23,9 @@ const MESSAGES = new Map(Object.entries({
   qualification_armed: "Test armed for 120 seconds",
   site_access_required: "Website access needed",
   website_access_unconfirmed: "Website access not granted",
-  private_access_enabled: "Turn off Private Browsing access",
-  private_access_unavailable: "Private access could not be checked",
   safari_profile_missing: "Safari did not provide a profile",
   safari_profile_not_uuid: "Safari returned an invalid profile",
-  regular_window_required: "Open a regular Safari window",
+  regular_window_required: "Open a Safari browsing window",
   default_binding_unavailable: "Saved default connection unavailable",
   native_connection_unavailable: "Cannot reach the Safari companion",
   setup_unavailable: "Setup unavailable",
@@ -68,7 +66,8 @@ function updateControls() {
   arm.hidden = status !== "enabled" || !canArm;
   arm.disabled = busy;
   options.hidden = disable.hidden && arm.hidden;
-  state.textContent = confirming ? "Replace the connected profile?" : (MESSAGES.get(status) ?? "Checking connection…");
+  state.textContent = busy ? "Checking connection…" : confirming ? "Replace the connected profile?" :
+    (MESSAGES.get(status) ?? "Checking connection…");
 }
 
 function show(result) {
@@ -106,6 +105,10 @@ async function refresh(manual) {
   } finally {
     busy = false;
     updateControls();
+    if (manual) {
+      check.textContent = "Checked";
+      setTimeout(() => { check.textContent = "Check again"; }, 1200);
+    }
   }
 }
 

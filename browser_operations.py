@@ -102,8 +102,8 @@ class BrowserOperations:
                 target = self.candidates.get(args["candidate_token"], scope)
                 if target is None or target.browser != browser:
                     return self.fail(browser, "target_changed")
-            reply = request(browser, "list" if action == "list" else "find",
-                            None if target is None else {"url": target.tab.url})
+            reply = request(browser, "list" if action == "list" else "find", None if target is None else {
+                "url": target.tab.url, **({"include_private": True} if browser == "safari" and target.tab.private else {})})
             if reply["status"] != "ok":
                 return blocker(browser, reply)
             rows = reply.get("tabs")
@@ -118,7 +118,8 @@ class BrowserOperations:
             if len({tab.ref for tab in entries}) != len(entries):
                 return self.fail(browser, "browser_error")
             if target is not None:
-                if reply.get("truncated") is True or not any(tab.ref == target.tab.ref and tab.url == target.tab.url for tab in entries):
+                if reply.get("truncated") is True or not any((tab.ref, tab.url, tab.private) ==
+                        (target.tab.ref, target.tab.url, target.tab.private) for tab in entries):
                     return self.fail(browser, "target_changed")
                 self.candidates.discard(args["candidate_token"])
                 capability = self.issue(target, scope)

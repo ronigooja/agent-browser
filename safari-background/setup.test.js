@@ -22,7 +22,7 @@ async function popup(replies, request) {
   }}, permissions: {request}};
   const flush = () => new Promise(resolve => setImmediate(resolve));
   let timer;
-  vm.runInNewContext(source, {document, browser, setTimeout(callback) { timer = callback; }, clearTimeout() { timer = undefined; }});
+  vm.runInNewContext(source, {document, browser, setTimeout(callback, delay) { if (delay === 3000) timer = callback; }, clearTimeout() { timer = undefined; }});
   await flush();
   return {at: id => elements.get(id), messages, flush, tick: () => timer()};
 }
@@ -75,4 +75,13 @@ test("website access needs a trusted click and does not bind a profile", async (
   assert.equal(ui.at("state").textContent, "Website access not granted");
   assert.equal(ui.at("grant").hidden, true);
   assert.equal(ui.at("check").hidden, false);
+});
+
+test("manual recheck acknowledges the click even when status stays the same", async () => {
+  const ui = await popup([{status: "binding_unavailable"}, {status: "binding_unavailable"}]);
+  ui.at("check").click();
+  assert.equal(ui.at("state").textContent, "Checking connection…");
+  await ui.flush();
+  assert.equal(ui.at("state").textContent, "Profile connection unavailable");
+  assert.equal(ui.at("check").textContent, "Checked");
 });

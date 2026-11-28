@@ -21,7 +21,7 @@ BLOCKERS = {
     "background_unavailable": "The browser has no verified way to open this page in the background. No foreground fallback was attempted.",
     "profile_required": "Open the Agent Browser toolbar popup on a regular website in the intended Safari profile and choose Connect this profile.",
     "binding_unavailable": "Open the signed AgentBrowserSafari app to check the connection. No browser operation was sent.",
-    "private_access_enabled_or_unverified": "Disable the Safari extension's access to Private Browsing and check again. No page was accessed.",
+    "private_access_enabled_or_unverified": "This Safari extension version does not support enabling Private Browsing access. Check for a matching signed update. No page was accessed.",
     "busy": "Another request is already using this browser context. No new operation was sent.",
     "read_unavailable": "The browser could not verify or access the selected document. No page content was returned.",
     "open_unconfirmed": "The browser could not confirm whether a tab opened. Inspect the browser before trying again; never fall back to a foreground open.",
@@ -105,16 +105,18 @@ class Tab:
     ref: str
     url: str
     title: str
+    private: bool = False
 
     @classmethod
     def from_reply(cls, tab):
         if (not isinstance(tab, dict) or not isinstance(tab.get("ref"), str) or not 0 < len(tab["ref"]) <= 1024
-                or not isinstance(tab.get("url"), str) or not isinstance(tab.get("title"), str)):
+                or not isinstance(tab.get("url"), str) or not isinstance(tab.get("title"), str)
+                or type(tab.get("private", False)) is not bool):
             raise ValueError("Invalid tab metadata")
-        return cls(tab["ref"], tab["url"], clipped(tab["title"], 500))
+        return cls(tab["ref"], tab["url"], clipped(tab["title"], 500), tab.get("private", False))
 
     def candidate(self):
-        return {"title": self.title, "url": sanitized_url(self.url)}
+        return {"title": self.title, "url": sanitized_url(self.url), **({"private": True} if self.private else {})}
 
 
 @dataclass(frozen=True)
@@ -151,8 +153,8 @@ class BrowserService:
             return dict(reply, status=normalized)
         return reply
 
-    def find(self, browser, url):
-        reply = self.request(browser, "find", {"url": url})
+    def find(self, browser, url, include_private=False):
+        reply = self.request(browser, "find", {"url": url, **({"include_private": True} if browser == "safari" and include_private else {})})
         if reply["status"] == "tab_ambiguous":
             return [], result("tab_ambiguous", browser, "The browser could not identify a unique tab. No page content was returned.")
         if reply["status"] != "ok":
@@ -189,7 +191,7 @@ class BrowserService:
         choices = [tab.candidate() for tab in matches[:10]]
         if authorize:
             for tab, choice in zip(matches, choices):
-                token = self.candidates.issue(scope, (browser, url, policy, tab.ref, tab.url))
+                token = self.candidates.issue(scope, (browser, url, policy, tab.ref, tab.url, tab.private))
                 if token:
                     choice["candidate_token"] = token
             if not any("candidate_token" in choice for choice in choices):
@@ -261,9 +263,11 @@ class BrowserService:
             state = self.request(browser, "wake")
         if state["status"] != "ok":
             return blocker(browser, state)
-        tabs, failure = self.find(browser, url)
+        tabs, failure = self.find(browser, url, include_private=mode == "session_tab")
         if failure:
             return failure
+        if mode != "session_tab":
+            tabs = [tab for tab in tabs if not tab.private]
         created = owned is not None
         if candidate or owned:
             pinned_ref = candidate[3] if candidate else owned.ref
@@ -272,7 +276,7 @@ class BrowserService:
                 return mismatch(browser, "tab_not_found")
             if reason := url_mismatch(tab.url, expected, policy):
                 return mismatch(browser, reason, tab.url)
-            if candidate and tab.url != candidate[4]:
+            if candidate and (tab.url, tab.private) != candidate[4:]:
                 return mismatch(browser, "candidate_url_changed", tab.url)
         else:
             matches = [tab for tab in tabs if not url_mismatch(tab.url, expected, policy)]
@@ -297,6 +301,8 @@ class BrowserService:
                 if opened["status"] != "ok":
                     return blocker(browser, opened)
                 tab = Tab.from_reply(opened.get("tab"))
+                if tab.private:
+                    return mismatch(browser, "unexpected_private_tab")
                 created = opened.get("created")
                 if type(created) is not bool:
                     raise ValueError("Invalid open response")

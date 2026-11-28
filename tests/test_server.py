@@ -450,9 +450,21 @@ class ServerTest(unittest.TestCase):
         self.assertEqual(output["reason"], "safari_production_host_unavailable")
         self.safari.state = "permission_required"
         output = self.setup("check", browser="safari")
-        self.assertIn("regular website, not the Start Page", output["instructions"])
+        self.assertIn("website, not the Start Page", output["instructions"])
         self.assertNotIn("AGENT_BROWSER_SAFARI_PROFILE", output["instructions"])
         self.assertEqual(self.safari.install_calls, [])
+
+    def test_safari_private_read_requires_session_confirmation(self):
+        self.safari.tabs = [dict(tab(), private=True)]
+        self.assertEqual(self.read("safari", mode="existing_tab")["status"], "open_tab_required")
+        self.assertEqual(self.safari.calls[-1][1], {"url": URL})
+        result = self.read("safari", mode="session_tab")
+        self.assertEqual(result["status"], "tab_confirmation_required")
+        self.assertIs(result["candidate"]["private"], True)
+        self.assertEqual(self.safari.calls[-1][1], {"url": URL, "include_private": True})
+        self.assertFalse(any(operation == "read" for operation, _, _ in self.safari.calls))
+        token = result["candidate"]["candidate_token"]
+        self.assertEqual(self.read("safari", mode="session_tab", candidate_token=token)["status"], "ok")
 
     def test_chrome_setup_adapter_stages_without_launching_and_does_not_pollute_stdout(self):
         class Bridge:

@@ -745,7 +745,7 @@ final class SetupWindow: NSObject, NSApplicationDelegate {
         title.font = .systemFont(ofSize: 24, weight: .semibold)
         status.font = .systemFont(ofSize: 15, weight: .semibold)
         let help = NSTextField(wrappingLabelWithString:
-            "Enable Agent Browser in the Safari profile you want to use. Open a regular website, then use the toolbar button to request access and connect. Leave Private Browsing access off. For Personal, keep a regular Safari window open. If its saved connection is unavailable, switch to a named profile, then reconnect Personal.")
+            "Enable Agent Browser in the Safari profile you want to use. Open a website, then use the toolbar button to connect. Private tabs follow Safari’s extension permission. With Personal, keep a Safari browsing window open.")
         let settings = NSButton(title: "Open Safari Extension Settings", target: self, action: #selector(openSettings))
         settings.bezelStyle = .rounded
         feedback.textColor = .secondaryLabelColor

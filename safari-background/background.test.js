@@ -160,14 +160,14 @@ test("setup waits for native readiness and never changes a profile without an ex
   assert.deepEqual(Object.keys(connect).sort(), ["instance", "phase", "v"]);
 });
 
-test("setup keeps permission failures distinct and does not connect without Safari's grant", async () => {
-  for (const [options, status] of [[{grant: false}, "site_access_required"],
-    [{privateAccess: true}, "private_access_enabled"], [{checkPrivate: async () => undefined}, "private_access_unavailable"]]) {
-    const messages = [];
-    const browser = await harness({...options, initiallySelected: false, nativeMessage: async message => { messages.push(message); }});
-    assert.equal((await browser.popup("enable")).status, status);
-    assert.deepEqual(messages.map(message => message.phase), ["identify"]);
-  }
+test("setup requires website access but never requires turning Private Browsing access off", async () => {
+  const messages = [];
+  const browser = await harness({grant: false, initiallySelected: false, nativeMessage: async message => { messages.push(message); }});
+  assert.equal((await browser.popup("enable")).status, "site_access_required");
+  assert.deepEqual(messages.map(message => message.phase), ["identify"]);
+  const allowed = await harness({privateAccess: true, initiallySelected: false,
+    nativeMessage: async message => message.phase === "selection_connect" ? {status: "connecting"} : undefined});
+  assert.equal((await allowed.popup("enable")).status, "connecting");
 });
 
 test("setup distinguishes missing profile evidence from native messaging failure", async () => {
@@ -211,6 +211,11 @@ test("Personal uses a private binding credential only after opt-in in a regular 
   assert.equal(pull.frontWindow, 0);
   assert.equal((await browser.popup("arm_qualification")).status, "regular_window_required");
   assert.equal(messages.some(x => x.phase === "arm_qualification"), false);
+
+  const privateWindows = windowWithTab();
+  privateWindows[0].incognito = privateWindows[0].tabs[0].incognito = true;
+  const privateOnly = await harness({initiallySelected: false, nativeMessage, windows: privateWindows, privateAccess: true});
+  assert.equal((await privateOnly.popup("enable")).status, "connecting");
 });
 
 async function qualificationHarness(options) {
@@ -476,12 +481,12 @@ test("qualification never retries or exposes a reference when create, focus or p
   }
 });
 
-test("blocks absent broad grant and unverified private access", async () => {
+test("blocks absent broad grant, not Private Browsing permission", async () => {
   const missing = await harness({grant: false});
   assert.equal((await missing.call("open", {url})).status, "site_access_required");
   assert.equal(missing.counters().creates, 0);
   const privateBrowser = await harness({privateAccess: true});
-  assert.equal((await privateBrowser.call("status", {})).status, "private_access_enabled_or_unverified");
+  assert.equal((await privateBrowser.call("status", {})).status, "ok");
 });
 
 test("a document target ignored by Safari stops extraction before the data probe", async () => {
@@ -541,7 +546,7 @@ test("rejects grants routed to another profile or instance", async () => {
   assert.equal(results[0].answer.status, "ok");
 });
 
-test("lists up to 32 regular HTTP(S) tabs and never includes private window or tab data", async () => {
+test("lists up to 32 regular HTTP(S) tabs when private access is off", async () => {
   const windows = windowWithTab();
   windows[0].tabs.push({ ...existing, id: 40, incognito: true, url: "https://private.example/" },
     { ...existing, id: 41, url: "file:///local" }, { ...existing, id: 42, windowId: 8 },
@@ -556,6 +561,24 @@ test("lists up to 32 regular HTTP(S) tabs and never includes private window or t
   assert.equal(result.tabs[0].window_id, 7);
   assert.ok(result.tabs.every(tab => tab.url === url));
   assert.equal((await browser.call("list", {ref: result.tabs[0].ref})).status, "invalid_request");
+});
+
+test("private target discovery is opt-in; background open never reuses or creates a private tab", async () => {
+  let access = true;
+  const windows = windowWithTab();
+  windows[0].incognito = windows[0].tabs[0].incognito = true;
+  const browser = await harness({windows, checkPrivate: async () => access});
+  assert.deepEqual(Array.from((await browser.call("find", {url})).tabs), []);
+  assert.equal((await browser.call("open", {url})).status, "no_regular_window");
+  assert.equal((await browser.call("front_open", {url})).status, "no_regular_window");
+  const [tab] = (await browser.call("find", {url, include_private: true})).tabs;
+  assert.equal(tab.private, true);
+  assert.equal((await browser.call("list", {})).tabs[0].ref, tab.ref);
+  assert.equal((await browser.call("read", {ref: tab.ref, expected_url: url})).text, "fixture");
+  access = false;
+  assert.equal((await browser.call("read", {ref: tab.ref, expected_url: url})).status, "target_changed");
+  assert.equal((await browser.call("list", {})).tabs.length, 0);
+  assert.equal(browser.counters().creates, 0);
 });
 
 test("passes only bounded declarative page operations to the packaged probe", async () => {
@@ -776,7 +799,7 @@ test("disable during the initial permission check prevents dispatch", async () =
   let release, entered, inventories = 0;
   const blocked = new Promise(resolve => { release = resolve; });
   const started = new Promise(resolve => { entered = resolve; });
-  const browser = await harness({checkPrivate: async () => { entered(); return blocked; },
+  const browser = await harness({checkGrant: async () => { entered(); return blocked; },
     getAll: async () => { inventories++; return windowWithTab(); }});
   const pending = browser.call("find", {url});
   await started;
