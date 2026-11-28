@@ -38,10 +38,10 @@ def uninstall_plan():
     return {
         "status": "manual_removal_required",
         "instructions": (
-            "Check Agent Browser in Safari > Settings > Extensions in each named profile. "
-            "If you choose to remove it, disable background requests in its setup popup, "
-            "turn off the extension in each enabled profile, and follow Safari's instructions "
-            "to uninstall the signed AgentBrowserSafari app. Clear AGENT_BROWSER_SAFARI_PROFILE "
+            "In Safari > Settings > Extensions, select Agent Browser and click Uninstall. "
+            "If Safari says the extension is part of AgentBrowserSafari, follow its Finder prompt to move the signed companion app to Trash. "
+            "Return to Safari and verify Agent Browser is absent from every named profile where it was enabled. "
+            "After removal, clear AGENT_BROWSER_SAFARI_PROFILE "
             "and any AGENT_BROWSER_SAFARI_BINARY override from your MCP configuration. "
             "A disconnected response does not verify removal. No files or Safari settings were changed."
         ),
