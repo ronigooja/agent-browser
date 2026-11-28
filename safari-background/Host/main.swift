@@ -3,6 +3,8 @@ import ApplicationServices
 import CoreGraphics
 import Darwin
 import Foundation
+import Security
+import SystemConfiguration
 
 func run(_ request: [String: Any], id: String) throws -> [String: Any] {
     func response(_ status: String) -> [String: Any] { ["v": IPC.version, "id": id, "status": status] }
@@ -402,18 +404,31 @@ struct RunningProcess: Equatable, Sendable {
     }
 }
 
-func currentConsole() -> Int64? {
+func currentConsole() -> SecuritySessionId? {
+    let caller = getuid()
     guard let session = CGSessionCopyCurrentDictionary() as? [String: Any],
           session[kCGSessionOnConsoleKey] as? Bool == true,
           session[kCGSessionLoginDoneKey] as? Bool == true,
-          IPC.integer(session[kCGSessionUserIDKey]) == Int64(getuid()) else { return nil }
-    return IPC.integer(session[kCGSessionConsoleSetKey])
+          IPC.integer(session[kCGSessionUserIDKey]) == Int64(caller) else { return nil }
+    var consoleUID: uid_t = 0
+    guard let consoleUser = SCDynamicStoreCopyConsoleUser(nil, &consoleUID, nil),
+          consoleUser as String != "loginwindow", consoleUID == caller else { return nil }
+    // The Quartz dictionary need not include kCGSessionConsoleSetKey.
+    // The caller's graphical security session identifies its login, not the active console;
+    // the Quartz and console-user checks above and workspace notifications check activity.
+    var sessionID: SecuritySessionId = 0
+    var attributes: SessionAttributeBits = []
+    guard SessionGetInfo(callerSecuritySession, &sessionID, &attributes) == errSecSuccess,
+          sessionID != noSecuritySession, sessionID != callerSecuritySession,
+          attributes.contains(.sessionHasGraphicAccess),
+          !attributes.contains(.sessionIsRoot), !attributes.contains(.sessionIsRemote) else { return nil }
+    return sessionID
 }
 
 struct FrontBinding {
     let original: RunningProcess
     let safari: RunningProcess
-    let console: Int64
+    let console: SecuritySessionId
 
     var foregroundBlock: IPC.FrontWindowBlock? {
         guard currentConsole() == console else { return .consoleUnverified }
