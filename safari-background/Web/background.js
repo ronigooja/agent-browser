@@ -636,7 +636,8 @@ async function frontOpenRestore(expires, authorize, trace) {
     const createdAt = performance.now();
     // Only re-read a still-matching candidate whose committed URL has not been reported yet.
     // A known different URL or pending destination is never eligible for another read.
-    const settleUntil = Math.min(expires, Date.now() + 160);
+    const settleUntil = Math.min(expires, Date.now() + (trace ? 800 : 160));
+    const recheckDelay = trace ? 150 : 40;
     let firstTabID, firstActivation;
     // Keep the low 14 bits as the existing failed check. The next two bits
     // categorize a mismatched URL (missing, empty, other); bits 16–17 count re-reads.
@@ -689,9 +690,9 @@ async function frontOpenRestore(expires, authorize, trace) {
         const missing = tab.url === undefined || tab.url === "";
         const stop = !missing ? 0 :
           tab.pendingUrl !== undefined && tab.pendingUrl !== targetURL ? pendingMismatch :
-          attempt >= 3 ? countBudget : Date.now() + 40 >= settleUntil ? timeBudget : 0;
+          attempt >= 3 ? countBudget : Date.now() + recheckDelay >= settleUntil ? timeBudget : 0;
         if (missing && !stop) {
-          await new Promise(resolve => setTimeout(resolve, 40));
+          await new Promise(resolve => setTimeout(resolve, recheckDelay));
           if (selectionBlock() || lastActivation !== firstActivation) return unavailable;
           if (Date.now() >= settleUntil) return failure(4096, urlTrace(tab.url) | timeBudget | await observeRejectedURL(tab, timeBudget));
           continue;

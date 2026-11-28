@@ -97,7 +97,7 @@ async function harness({windows = [], grant = true, privateAccess = false, ignor
   const context = vm.createContext({browser, crypto: {randomUUID}, URL, Date: {now: () => now}, performance: {now: () => now},
     setTimeout(callback, delay) {
       delays.push(delay);
-      if (delay === 40 || delay === 100) { now += delay; Promise.resolve().then(callback); }
+      if ([40, 100, 150].includes(delay)) { now += delay; Promise.resolve().then(callback); }
       return 1;
     }, clearTimeout() {}});
   vm.runInContext(readFileSync(join(__dirname, "../extension/shared/read-page.js"), "utf8"), context);
@@ -257,13 +257,14 @@ test("front window only settles a missing URL on the same tab within the bounded
   for (const [urls, expected, samples, bits, replacement, pending, snapshotDelay] of [
     [[undefined, fixture], "safari_window_candidate", 2, 1 << 16],
     [["", fixture], "safari_window_candidate", 2, 1 << 16],
+    [["", "", "", fixture], "safari_window_candidate", 4, 3 << 16],
     [[undefined], "safari_window_unconfirmed", 12, 4096 | (1 << 14) | (3 << 16) | (3 << 18) | (3 << 20)],
     [[""], "safari_window_unconfirmed", 12, 4096 | (2 << 14) | (3 << 16) | (3 << 18) | (3 << 20)],
     [[url, fixture], "safari_window_unconfirmed", 1, 4096 | (3 << 14)],
     [["about:blank", fixture], "safari_window_unconfirmed", 1, 4096 | (3 << 14)],
     [[undefined, fixture], "safari_window_unconfirmed", 2, undefined, true],
     [[undefined, fixture], "safari_window_unconfirmed", 1, 4096 | (1 << 14) | (1 << 18), false, url],
-    [["", fixture], "safari_window_unconfirmed", 2, 4096 | (2 << 14) | (2 << 18) | (1 << 20) | (34 << 22), false, undefined, 120],
+    [["", fixture], "safari_window_unconfirmed", 2, 4096 | (2 << 14) | (2 << 18) | (1 << 20) | (100 << 22), false, undefined, 650],
   ]) {
     let reads = 0;
     const browser = await frontWindowHarness({getAll: async ({populate}) => {
