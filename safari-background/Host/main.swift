@@ -274,6 +274,9 @@ func runFrontWindow(id: String, profile: UUID, browser: NSRunningApplication?, e
                 record["url_state"] = urlState[Int((checks >> 14) & 3)]
                 let stopReason = ["not_reported", "pending_mismatch", "time_budget", "count_budget"]
                 record["url_recheck_stop"] = stopReason[Int((checks >> 18) & 3)]
+                let observation = Int((checks >> 20) & 3)
+                record["late_url_observation"] = ["not_sampled", "blank_observed", "interrupted", "not_observed"][observation]
+                if observation == 1 { record["blank_observed_ms_after_create"] = (checks >> 22) * 10 }
             }
             record["host_stage"] = traceStage
             record["activations"] = observed.activations.map(category)

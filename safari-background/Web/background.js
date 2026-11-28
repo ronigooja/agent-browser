@@ -631,6 +631,7 @@ async function frontOpenRestore(expires, authorize, trace) {
   let stage = "create_rejected";
   try {
     const created = await browser.windows.create({url: frontWindowURL, type: "normal", focused: true, incognito: false});
+    const createdAt = performance.now();
     // Only re-read a still-matching candidate whose committed URL has not been reported yet.
     // A known different URL or pending destination is never eligible for another read.
     const settleUntil = Math.min(expires, Date.now() + 160);
@@ -640,6 +641,30 @@ async function frontOpenRestore(expires, authorize, trace) {
     // Bits 18–19 classify why an unavailable URL was not re-read: pending, time, count.
     const urlTrace = value => value === undefined ? 1 << 14 : value === "" ? 2 << 14 : 3 << 14;
     const pendingMismatch = 1 << 18, timeBudget = 2 << 18, countBudget = 3 << 18;
+    const observeRejectedURL = async (tab, details) => {
+      if (!trace || details === pendingMismatch || (tab.url !== undefined && tab.url !== "")) return 0;
+      const until = Math.min(expires, Date.now() + 1000);
+      const stable = () => !selectionBlock() && lastActivation === firstActivation &&
+        windowCreationEpoch === creation + 1 && lastCreatedWindow === created.id && Date.now() < until;
+      // This observation cannot promote a rejected result or authorize restoration.
+      for (let sample = 1; sample <= 8 && Date.now() + 100 < until; sample++) {
+        await new Promise(resolve => setTimeout(resolve, 100));
+        if (!stable()) return 2 << 20;
+        try {
+          const windows = await browser.windows.getAll({populate: true});
+          const window = Array.isArray(windows) && windows.length === 1 ? windows[0] : null;
+          const current = Array.isArray(window?.tabs) && window.tabs.length === 1 ? window.tabs[0] : null;
+          if (await setupStatus() !== "ok" || !stable() || !normal(window) || window.id !== created.id ||
+              window.focused !== true || !regular(current) || current.id !== firstTabID ||
+              current.windowId !== created.id || current.active !== true ||
+              (current.pendingUrl !== undefined && current.pendingUrl !== frontWindowURL)) return 2 << 20;
+          const elapsed = Math.min(100, Math.max(0, Math.round((performance.now() - createdAt) / 10)));
+          if (current.url === frontWindowURL) return (1 << 20) | (elapsed << 22);
+          if (current.url !== undefined && current.url !== "") return 2 << 20;
+        } catch (_) { return 2 << 20; }
+      }
+      return 3 << 20;
+    };
     for (let attempt = 0; ; attempt++) {
       stage = "snapshot_rejected";
       const after = await browser.windows.getAll({populate: true});
@@ -656,7 +681,8 @@ async function frontOpenRestore(expires, authorize, trace) {
           failed(tab.active !== true, 2048)) return failure(checks);
       if (attempt === 0) { firstTabID = tab.id; firstActivation = lastActivation; }
       if (tab.id !== firstTabID || lastActivation !== firstActivation) return unavailable;
-      if (attempt > 0 && Date.now() >= settleUntil) return failure(4096, timeBudget | (tab.url === frontWindowURL ? 0 : urlTrace(tab.url)));
+      if (attempt > 0 && Date.now() >= settleUntil) return failure(4096, timeBudget |
+        (tab.url === frontWindowURL ? 0 : urlTrace(tab.url)) | await observeRejectedURL(tab, timeBudget));
       if (tab.url !== frontWindowURL) {
         const missing = tab.url === undefined || tab.url === "";
         const stop = !missing ? 0 :
@@ -665,10 +691,10 @@ async function frontOpenRestore(expires, authorize, trace) {
         if (missing && !stop) {
           await new Promise(resolve => setTimeout(resolve, 40));
           if (selectionBlock() || lastActivation !== firstActivation) return unavailable;
-          if (Date.now() >= settleUntil) return failure(4096, urlTrace(tab.url) | timeBudget);
+          if (Date.now() >= settleUntil) return failure(4096, urlTrace(tab.url) | timeBudget | await observeRejectedURL(tab, timeBudget));
           continue;
         }
-        return failure(4096, urlTrace(tab.url) | stop);
+        return failure(4096, urlTrace(tab.url) | stop | await observeRejectedURL(tab, stop));
       }
       if (tab.pendingUrl !== undefined && tab.pendingUrl !== frontWindowURL) return failure(8192);
       return trace ? {status: "safari_window_candidate", trace_stage: "candidate", trace_checks: attempt << 16} : {status: "safari_window_candidate"};
