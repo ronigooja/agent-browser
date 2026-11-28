@@ -125,6 +125,7 @@ async function harness({windows = [], grant = true, privateAccess = false, ignor
   const execute = vm.runInContext("execute", context);
   return {call: (operation, payload) => execute({operation, payload, expires: now + 10000}),
     poll: () => vm.runInContext("poll(enabledProfile)", context),
+    closeWindows: () => { windows = []; },
     fireFocus: id => onFocusChanged.fire(id),
     bound: (result, operation) => vm.runInContext("bound", context)({v: 4, id: "a".repeat(32), ...result}, operation),
     nextPollDelay: () => { vm.runInContext("timer = undefined; schedule()", context); return delays.at(-1); },
@@ -216,6 +217,33 @@ test("Personal uses a private binding credential only after opt-in in a regular 
   privateWindows[0].incognito = privateWindows[0].tabs[0].incognito = true;
   const privateOnly = await harness({initiallySelected: false, nativeMessage, windows: privateWindows, privateAccess: true});
   assert.equal((await privateOnly.popup("enable")).status, "connecting");
+});
+
+test("Personal stays connected after its last window closes without automatically opening one", async () => {
+  const profile = "00000000-0000-0000-0000-000000000001";
+  let request, answer, pulls = 0;
+  const browser = await harness({initiallySelected: false, windows: windowWithTab(), nativeMessage: async message => {
+    if (message.phase === "identify") return {status: "identified", profile};
+    if (message.phase === "selection_connect") return {status: "connecting"};
+    if (message.phase === "pull") {
+      assert.ok(message.defaultCapability);
+      pulls++;
+      return request ? {status: "claimed", profile, instance: browser.instance, request} : {status: "empty", revision: binding};
+    }
+    if (message.phase === "result") answer = message.answer;
+  }});
+  assert.equal((await browser.popup("enable")).status, "connecting");
+  await browser.poll();
+  browser.closeWindows();
+  for (const [operation, payload, status] of [["status", {}, "ok"], ["open", {url}, "no_regular_window"]]) {
+    request = {v: 4, id: "e".repeat(32), operation, payload, expires: Date.now() + 10000};
+    answer = undefined;
+    await browser.poll();
+    assert.equal(answer?.status, status);
+  }
+  assert.equal(pulls, 3);
+  assert.equal(browser.counters().creates, 0);
+  assert.equal(browser.windowCreates.length, 0);
 });
 
 async function qualificationHarness(options) {

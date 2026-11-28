@@ -50,13 +50,10 @@ const isID = id => Number.isSafeInteger(id) && id >= 0;
 const regular = tab => tab?.incognito === false && isID(tab.id) && isID(tab.windowId);
 const normal = window => window?.type === "normal" && window.incognito === false && isID(window.id);
 
-async function hasBrowserWindow(current = false) {
+async function canConnectFromCurrentWindow() {
   try {
-    const allowPrivate = await privateAllowed();
-    const eligible = window => normal(window) || (allowPrivate && browserWindow(window, true));
-    if (current) return eligible(await browser.windows.getCurrent());
-    const windows = await browser.windows.getAll({populate: false});
-    return Array.isArray(windows) && windows.some(eligible);
+    const window = await browser.windows.getCurrent();
+    return normal(window) || (browserWindow(window, true) && await privateAllowed());
   } catch (_) { return false; }
 }
 
@@ -851,7 +848,7 @@ function bound(answer, operation) {
 async function poll(profile) {
   const selection = selectionEpoch;
   const setupReady = await siteAccessStatus() === "ok";
-  if (profile === defaultProfile && (!defaultCapability || !await hasBrowserWindow())) {
+  if (profile === defaultProfile && !defaultCapability) {
     bufferedImage = undefined;
     return;
   }
@@ -929,7 +926,7 @@ async function setup(command, revision) {
   if (identity?.status !== "identified") return {status: "native_connection_unavailable"};
   if (typeof identity.profile !== "string" || !uuid.test(identity.profile)) return {status: "safari_profile_not_uuid"};
   const profile = identity.profile.toLowerCase();
-  if (profile === defaultProfile && !await hasBrowserWindow(true)) {
+  if (profile === defaultProfile && !await canConnectFromCurrentWindow()) {
     return {status: "regular_window_required"};
   }
   if (command === "disable") {
