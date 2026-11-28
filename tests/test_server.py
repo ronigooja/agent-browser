@@ -55,6 +55,8 @@ class Fake:
                     **getattr(self, "qualification_fields", {})}
         if operation == "qualify_window_diagnose":
             return {"status": "qualification_blocked", "reason": getattr(self, "diagnostic_reason", "accessibility_query_failed")}
+        if operation == "front_open_restore":
+            return getattr(self, "front_restore_reply", {"status": "safari_window_candidate", "focus": "restored", "ref": "private"})
         raise AssertionError(operation)
 
     def profiles(self):
@@ -334,6 +336,18 @@ class ServerTest(unittest.TestCase):
         self.assertEqual(reply["status"], "qualification_unconfirmed")
         self.assertIsNone(reply["dispatched"])
         self.assertNotIn("reason", reply)
+
+    def test_safari_front_open_restore_is_opt_in_and_returns_no_capability(self):
+        self.assertEqual(self.setup("front_open_restore", browser="safari")["status"], "consent_required")
+        self.assertEqual(self.safari.calls, [])
+        reply = self.setup("front_open_restore", browser="safari", approved=True)
+        self.assertEqual(reply["status"], "safari_window_candidate")
+        self.assertEqual(reply["focus"], "restored")
+        self.assertNotIn("ref", reply)
+        self.assertEqual([(op, data) for op, data, _ in self.safari.calls], [("front_open_restore", {})])
+        self.safari.front_restore_reply = {"status": "timeout"}
+        self.assertEqual(self.setup("front_open_restore", browser="safari", approved=True)["status"], "safari_window_unconfirmed")
+        self.assertEqual(len(self.safari.calls), 2)
 
     def test_safari_window_diagnostic_never_sends_qualification(self):
         reasons = ("accessibility_query_failed", "quartz_snapshot_unavailable", "quartz_owner_unverified",

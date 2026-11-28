@@ -45,25 +45,28 @@ class Setup:
     def call(self, args, scope):
         allowed = {"check": set(), "prepare": {"approved", "update"}, "install": {"grant", "profile"},
                    "uninstall": {"approved"}, "cleanup_uninstall": {"approved", "removal_confirmed"},
-                   "qualify_window": {"approved"}, "qualify_window_diagnose": set()}
+                   "qualify_window": {"approved"}, "qualify_window_diagnose": set(),
+                   "front_open_restore": {"approved"}}
         if not isinstance(args, dict) or args.get("browser") not in BROWSERS:
             raise ValueError("Choose safari or chrome for setup_extension.")
         browser, action = args["browser"], args.get("action")
         if not isinstance(action, str) or action not in allowed or args.keys() - allowed[action] - {"action", "browser"}:
             raise ValueError("Invalid action or arguments for setup_extension.")
-        if action in ("qualify_window", "qualify_window_diagnose") and browser != "safari":
-            raise ValueError("Zero-window qualification is only for Safari.")
-        if browser == "safari" and action not in ("check", "uninstall", "cleanup_uninstall", "qualify_window") and (action == "install" or {"approved", "update"} & args.keys()):
+        if action in ("qualify_window", "qualify_window_diagnose", "front_open_restore") and browser != "safari":
+            raise ValueError("This window action is only for Safari.")
+        if browser == "safari" and action not in ("check", "uninstall", "cleanup_uninstall", "qualify_window", "front_open_restore") and (action == "install" or {"approved", "update"} & args.keys()):
             raise ValueError("Safari setup is manual; use check for production setup guidance.")
         if action == "prepare" and any(type(args.get(key, False)) is not bool for key in ("approved", "update")):
             raise ValueError("approved and update must be booleans.")
         if action == "install" and (not token_valid(args.get("grant")) or (
                 "profile" in args and not profile_directory(args["profile"]))):
             raise ValueError("Use the grant and profile returned by prepare.")
-        if action in ("uninstall", "cleanup_uninstall", "qualify_window") and any(
+        if action in ("uninstall", "cleanup_uninstall", "qualify_window", "front_open_restore") and any(
                 type(args.get(key, False)) is not bool for key in ("approved", "removal_confirmed")):
             raise ValueError("Approval and removal confirmation must be booleans.")
         try:
+            if action == "front_open_restore":
+                return self.front_open_restore(args.get("approved", False))
             if action == "qualify_window_diagnose":
                 return self.diagnose_window()
             if action == "qualify_window":
@@ -108,6 +111,22 @@ class Setup:
         if status in ("extension_disconnected", "extension_required", "permission_required", "profile_required"):
             return blocker("safari", reply)
         return result("diagnostic_unavailable", "safari", "No verified native preflight result was returned.", dispatched=False)
+
+    def front_open_restore(self, approved):
+        if not approved:
+            return result("consent_required", "safari", "Ask for explicit approval to briefly activate Safari and open one neutral test window. The actual profile must be verified before using that window.")
+        reply = self.service.request("safari", "front_open_restore")
+        status = reply["status"]
+        if status == "safari_window_candidate":
+            focus = reply.get("focus")
+            if focus not in ("restored", "already_safari", "user_changed", "unconfirmed"):
+                focus = "unconfirmed"
+            return result(status, "safari", "Verify the window’s actual named Safari profile before using it. No target URL or automatic cleanup was authorized.", focus=focus)
+        if status == "safari_window_blocked":
+            return result(status, "safari", "A precondition for opening the neutral Safari window was not met. No window creation request was sent.", dispatched=False)
+        if status in ("extension_disconnected", "extension_required", "permission_required", "profile_required"):
+            return blocker("safari", reply)
+        return result("safari_window_unconfirmed", "safari", "Could not verify the window outcome. Inspect Safari; no retry was sent.")
 
     def uninstall(self, browser, approved):
         if not approved:
