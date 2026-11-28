@@ -41,7 +41,8 @@ class Fake:
         if operation == "find":
             return {"status": "ok", "tabs": self.tabs}
         if operation == "open":
-            self.tabs = [self.opened["tab"]]
+            if self.opened["status"] == "ok":
+                self.tabs = [self.opened["tab"]]
             return self.opened
         if operation == "read":
             return self.pages.pop(0) if self.pages else {
@@ -126,6 +127,19 @@ class ServerTest(unittest.TestCase):
         self.assertNotIn("cleanup_token", output)
         self.assertEqual([call[0] for call in self.chrome.calls], ["status", "find", "read"])
         self.assertEqual(self.safari.calls, [])
+
+    def test_background_open_preserves_distinct_window_failures(self):
+        for browser, backend in (("safari", self.safari), ("chrome", self.chrome)):
+            for status in ("no_regular_window", "window_snapshot_unavailable"):
+                with self.subTest(browser=browser, status=status):
+                    backend.calls.clear()
+                    backend.tabs = []
+                    backend.opened = {"status": status}
+                    output = self.read(browser)
+                    self.assertEqual(output["status"], status)
+                    self.assertIn("No foreground fallback was attempted", output["message"])
+                    self.assertNotIn("cleanup_token", output)
+                    self.assertEqual([operation for operation, _, _ in backend.calls], ["status", "find", "open"])
 
     def test_public_chrome_recovers_without_sending_url_to_wake(self):
         self.chrome.state = "disconnected"

@@ -18,7 +18,8 @@ BLOCKERS = {
     "extension_disconnected": "Check the extension in the intended browser/profile with setup_extension. Do not reinstall or fall back to a foreground open.",
     "extension_ambiguous": "More than one browser extension context is connected. Ask the user to identify the intended context; do not read or open a page.",
     "permission_required": "Ask the user to enable website access for all sites once in the browser's extension settings, then check the connection. Do not request a per-site grant.",
-    "background_unavailable": "The browser has no verified way to open this page in the background. No foreground fallback was attempted.",
+    "no_regular_window": "No eligible regular window was available for a background tab. Open a regular window in the connected browser profile, then retry the original URL. No foreground fallback was attempted.",
+    "window_snapshot_unavailable": "The browser could not verify the window and tab state needed for this request. Check the intended regular window and retry the original URL. No foreground fallback was attempted.",
     "profile_required": "Open the Agent Browser toolbar popup on a regular website in the intended Safari profile and choose Connect this profile.",
     "binding_unavailable": "Open the signed AgentBrowserSafari app to check the connection. No browser operation was sent.",
     "private_access_enabled_or_unverified": "This Safari extension version does not support enabling Private Browsing access. Check for a matching signed update. No page was accessed.",
@@ -147,8 +148,7 @@ class BrowserService:
             return {"status": "browser_error"}
         if not isinstance(reply, dict) or not isinstance(reply.get("status"), str):
             return {"status": "browser_error"}
-        normalized = {"missing": "extension_required", "pending": "extension_pending", "no_regular_window": "background_unavailable",
-                      "window_snapshot_unavailable": "background_unavailable", "site_access_required": "permission_required",
+        normalized = {"missing": "extension_required", "pending": "extension_pending", "site_access_required": "permission_required",
                       "disconnected": "extension_disconnected", "ambiguous": "extension_ambiguous"}.get(reply["status"])
         if normalized:
             return dict(reply, status=normalized)
