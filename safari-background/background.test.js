@@ -156,10 +156,10 @@ async function frontWindowHarness(options = {}) {
     if (message.phase === "result") result = JSON.parse(JSON.stringify(message.answer));
   }});
   return {...browser, authorizations: () => authorizations, request: async ({payload = {}, profile = browser.profile,
-    instance = browser.instance, expires = Date.now() + 4000, extras} = {}) => {
+    instance = browser.instance, expires = Date.now() + 4000, extras, requestExtras} = {}) => {
     result = undefined;
     next = {status: "claimed", profile, instance, ...extras,
-      request: {v: 3, id, operation: "front_open_restore", payload, expires}};
+      request: {v: 3, id, operation: "front_open_restore", payload, expires, ...requestExtras}};
     await browser.poll();
     if (!result) return undefined;
     assert.equal(result.id, id);
@@ -214,6 +214,29 @@ test("front window ambiguity exposes no handles and the poll never replays creat
     assert.equal(browser.windowCreates.length, 1);
     assert.deepEqual(browser.counters(), {scripts: 0, creates: 0, closes: 0, focuses: 0, captures: 0});
   }
+});
+
+test("front window trace is opt-in, strictly framed, and reports only bounded checks", async () => {
+  const browser = await frontWindowHarness();
+  assert.equal(await browser.request({requestExtras: {trace_front_window: false}}), undefined);
+  assert.equal(await browser.request({requestExtras: {trace_front_window: true, extra: true}}), undefined);
+  assert.deepEqual(await browser.request({requestExtras: {trace_front_window: true}}),
+    {status: "safari_window_candidate", trace_stage: "candidate", trace_checks: 0});
+  const rejected = await frontWindowHarness({qualificationThrows: true});
+  assert.deepEqual(await rejected.request({requestExtras: {trace_front_window: true}}),
+    {status: "safari_window_unconfirmed", trace_stage: "create_rejected"});
+  const failed = await frontWindowHarness({qualificationEvent: "other_window"});
+  assert.deepEqual(await failed.request({requestExtras: {trace_front_window: true}}),
+    {status: "safari_window_unconfirmed", trace_stage: "postcheck_failed", trace_checks: 256});
+  const snapshot = await frontWindowHarness({getAll: async options => {
+    if (options.populate) throw Error("snapshot rejected");
+    return [];
+  }});
+  assert.deepEqual(await snapshot.request({requestExtras: {trace_front_window: true}}),
+    {status: "safari_window_unconfirmed", trace_stage: "snapshot_rejected"});
+  const blocked = await frontWindowHarness({grant: false});
+  assert.deepEqual(await blocked.request({requestExtras: {trace_front_window: true}}),
+    {status: "safari_window_blocked", reason: "permissions_unverified"});
 });
 
 test("qualification requires the exact bundled popup and grant, and yields only a one-shot fixture candidate", async () => {

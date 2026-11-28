@@ -592,7 +592,7 @@ async function frontOpen({url}, expires) {
   } catch (_) { return actionUnconfirmed; }
 }
 
-async function frontOpenRestore(expires, authorize) {
+async function frontOpenRestore(expires, authorize, trace) {
   const unavailable = {status: "safari_window_unconfirmed"};
   const blocked = reason => ({status: "safari_window_blocked", reason});
   if (!authorize) return blocked("foreground_unverified");
@@ -628,17 +628,24 @@ async function frontOpenRestore(expires, authorize) {
   if (expired(authorization.expires)) return blocked("lease_expired");
 
   // Never send caller data to windows.create, navigate the candidate, register its tab, or allocate ownership.
+  let stage = "create_rejected";
   try {
     const created = await browser.windows.create({url: frontWindowURL, type: "normal", focused: true, incognito: false});
+    stage = "snapshot_rejected";
     const after = await browser.windows.getAll({populate: true});
+    stage = "postcheck_error";
     const candidate = Array.isArray(after) && after.length === 1 ? after[0] : null;
     const tab = Array.isArray(candidate?.tabs) && candidate.tabs.length === 1 ? candidate.tabs[0] : null;
-    if (await setupStatus() !== "ok" || selectionBlock() || windowCreationEpoch !== creation + 1 ||
-        !normal(created) || created.focused !== true || !normal(candidate) || candidate.focused !== true ||
-        candidate.id !== created.id || lastCreatedWindow !== created.id || !regular(tab) || tab.windowId !== candidate.id ||
-        tab.active !== true || tab.url !== frontWindowURL || (tab.pendingUrl !== undefined && tab.pendingUrl !== frontWindowURL)) return unavailable;
-    return {status: "safari_window_candidate"};
-  } catch (_) { return unavailable; }
+    let checks = 0;
+    const failed = (value, bit) => { if (value) checks |= bit; return value; };
+    if (failed(await setupStatus() !== "ok", 1) || failed(selectionBlock(), 2) || failed(windowCreationEpoch !== creation + 1, 4) ||
+        failed(!normal(created), 8) || failed(created.focused !== true, 16) || failed(!normal(candidate), 32) || failed(candidate.focused !== true, 64) ||
+        failed(candidate.id !== created.id, 128) || failed(lastCreatedWindow !== created.id, 256) || failed(!regular(tab), 512) || failed(tab.windowId !== candidate.id, 1024) ||
+        failed(tab.active !== true || tab.url !== frontWindowURL || (tab.pendingUrl !== undefined && tab.pendingUrl !== frontWindowURL), 2048)) {
+      return trace ? {...unavailable, trace_stage: "postcheck_failed", trace_checks: checks} : unavailable;
+    }
+    return trace ? {status: "safari_window_candidate", trace_stage: "candidate", trace_checks: checks} : {status: "safari_window_candidate"};
+  } catch (_) { return trace ? {...unavailable, trace_stage: stage} : unavailable; }
 }
 
 async function qualifyWindow(expires, armID) {
@@ -699,7 +706,7 @@ async function execute(request, armID, authorize) {
   const {operation, payload, expires} = request;
   if (!validPayload(operation, payload) || !Number.isSafeInteger(expires)) return {status: "invalid_request"};
   if (operation === "qualify_window") return qualifyWindow(expires, armID);
-  if (operation === "front_open_restore") return frontOpenRestore(expires, authorize);
+  if (operation === "front_open_restore") return frontOpenRestore(expires, authorize, request.trace_front_window === true);
   if (expired(expires)) return {status: "timeout"};
   const selection = selectionEpoch;
   const status = await setupStatus();
@@ -756,7 +763,8 @@ async function poll(profile) {
        !exact(request, ["v", "id", "operation", "payload", "expires"]))) return;
   if (request.operation === "front_open_restore" &&
       (!exact(grant, ["status", "profile", "instance", "request"]) || request.id.length !== 32 ||
-       !exact(request, ["v", "id", "operation", "payload", "expires"]))) return;
+       !(exact(request, ["v", "id", "operation", "payload", "expires"]) ||
+         (request.trace_front_window === true && exact(request, ["v", "id", "operation", "payload", "expires", "trace_front_window"]))))) return;
   if (selection !== selectionEpoch) return;
   let result;
   try { result = await execute(request, typeof grant.arm === "string" ? grant.arm.toLowerCase() : undefined,
@@ -764,6 +772,7 @@ async function poll(profile) {
   catch (_) { result = {status: uncertainStatus(request.operation, request.payload) ?? "browser_error"}; }
   if (selection !== selectionEpoch && !(request.operation === "qualify_window" && result.status === "qualification_blocked")) {
     result = {status: uncertainStatus(request.operation, request.payload) ?? "disconnected"};
+    if (request.operation === "front_open_restore" && request.trace_front_window === true) result.trace_stage = "selection_changed";
   }
   await native("result", {selectedProfile: profile, id: request.id,
     answer: bound({v: version, id: request.id, ...result}, request.operation)});
