@@ -8,7 +8,7 @@ enum IPC {
     static let version: Int64 = 5
     static let limit = 65_536
     static let stateLimit = 262_144
-    static let operations: Set<String> = ["status", "find", "window_snapshot", "open", "read", "close", "list", "page", "tab", "front_open", "front_open_restore", "personal_open_restore", "capture", "capture_chunk", "qualify_window", "qualify_window_diagnose", "run_background_js"]
+    static let operations: Set<String> = ["status", "find", "window_snapshot", "open", "read", "close", "list", "page", "tab", "front_open", "front_open_restore", "personal_open_restore", "personal_bootstrap_open", "capture", "capture_chunk", "qualify_window", "qualify_window_diagnose", "run_background_js"]
     static let frontWindowVersion: Int64 = 3
     static let qualificationLifetime: Int64 = 120_000
     // Internal mailbox discriminator, never accepted as a Safari-supplied profile ID.
@@ -181,9 +181,16 @@ enum IPC {
     }
 
     struct State: Codable {
+        struct PersonalReceipt: Codable {
+            let ref: String
+            let revision: UUID
+            let expires: Int64
+            let foregroundPID: Int32
+        }
         var presence: Presence? = nil
         var lease: Lease? = nil
         var qualificationArm: QualificationArm? = nil
+        var personalReceipt: PersonalReceipt? = nil
 
         mutating func takeQualification(for profile: UUID, now: Int64) -> QualificationArm? {
             let arm = qualificationArm

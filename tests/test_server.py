@@ -51,7 +51,7 @@ class Fake:
             return {"status": "ok", "tabs": self.tabs}
         if operation == "window_snapshot":
             return self.window_snapshot
-        if operation == "open":
+        if operation in ("open", "personal_bootstrap_open"):
             if self.opened["status"] == "ok":
                 self.tabs = [self.opened["tab"]]
             return self.opened
@@ -227,7 +227,7 @@ class ServerTest(unittest.TestCase):
                 self.assertIn("cleanup_token", output)
                 self.assertEqual([(op, data) for op, data, _ in self.safari.calls], [
                     ("status", {}), ("find", {"url": URL}), ("window_snapshot", {}),
-                    ("personal_open_restore", {}), ("open", {"url": URL, "window_ref": ref}),
+                     ("personal_open_restore", {}), ("personal_bootstrap_open", {"url": URL, "window_ref": ref}),
                     ("read", {"ref": tab()["ref"], "expected_url": URL}),
                 ])
 
@@ -271,7 +271,7 @@ class ServerTest(unittest.TestCase):
         output = self.read("safari", allow_safari_window_restore=True)
         self.assertEqual(output["status"], "no_regular_window")
         self.assertNotIn("cleanup_token", output)
-        self.assertEqual([op for op, _, _ in self.safari.calls], ["status", "find", "window_snapshot", "personal_open_restore", "open"])
+        self.assertEqual([op for op, _, _ in self.safari.calls], ["status", "find", "window_snapshot", "personal_open_restore", "personal_bootstrap_open"])
 
     def test_safari_personal_restore_opt_in_is_not_used_outside_a_new_windowless_safari_public_read(self):
         self.safari.tabs = self.chrome.tabs = []

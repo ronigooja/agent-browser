@@ -16,6 +16,7 @@ func run(_ request: [String: Any], id: String) throws -> [String: Any] {
     let diagnostic = operation == "qualify_window_diagnose"
     let qualification = operation == "qualify_window"
     let personalWindow = operation == "personal_open_restore"
+    let personalOpen = operation == "personal_bootstrap_open"
     let frontWindow = personalWindow || operation == "front_open_restore"
     let traceFront = frontWindow && (request["trace_front_window"] as? Bool == true)
     var fields: Set<String> = ["v", "id", "operation", "payload", "expires"]
@@ -39,16 +40,18 @@ func run(_ request: [String: Any], id: String) throws -> [String: Any] {
     catch { return response("binding_unavailable") }
     defer { close(binding.0) }
     guard let profile = binding.2.profile else { return response("profile_required") }
+    if personalOpen && profile != IPC.defaultProfile { return response("window_snapshot_unavailable") }
     if qualification && profile == IPC.defaultProfile { return blocked(.armMissingOrInvalid) }
     if let reason = IPC.frontWindowProfileBlock(operation: operation, profile: profile) { return reason.response(id: id) }
-    if frontWindow { return runFrontWindow(id: id, profile: profile, browser: browser, expires: expires, deadline: deadline, trace: traceFront) }
+    if frontWindow { return runFrontWindow(id: id, profile: profile, browser: browser, expires: expires, deadline: deadline,
+                                           trace: traceFront, revision: binding.2.revision) }
     let kind = payload["kind"] as? String ?? ""
-    let mutation = qualification || operation == "open" || operation == "close" || operation == "tab" || operation == "front_open" || operation == "run_background_js" ||
+    let mutation = qualification || personalOpen || operation == "open" || operation == "close" || operation == "tab" || operation == "front_open" || operation == "run_background_js" ||
         (operation == "page" && IPC.pageMutations.contains(kind))
-    let backgroundMutation = operation == "open" || operation == "close" || (operation == "tab" && kind == "navigate")
+    let backgroundMutation = personalOpen || operation == "open" || operation == "close" || (operation == "tab" && kind == "navigate")
     let foregroundMutation = operation == "front_open" || (operation == "tab" && kind == "activate")
     let capture = operation == "capture"
-    let uncertain = qualification ? "unconfirmed" : operation == "open" ? "open_unconfirmed" : operation == "close" ? "cleanup_unconfirmed" : "action_unconfirmed"
+    let uncertain = qualification ? "unconfirmed" : (operation == "open" || personalOpen) ? "open_unconfirmed" : operation == "close" ? "cleanup_unconfirmed" : "action_unconfirmed"
     if browser == nil && !qualification {
         return response(operation == "close" ? "cleanup_instance_changed" : "disconnected")
     }
@@ -189,7 +192,16 @@ func run(_ request: [String: Any], id: String) throws -> [String: Any] {
                     armID = nil
                     leaseExpiry = expires
                 }
-                if mutation && instance == nil { return response(operation == "close" ? "cleanup_instance_changed" : "disconnected") }
+                if personalOpen {
+                    guard Set(payload.keys) == ["url", "window_ref"], let ref = payload["window_ref"] as? String,
+                          let receipt = state.personalReceipt, receipt.expires > IPC.now,
+                          receipt.revision == binding.2.revision, receipt.ref == ref,
+                          receipt.foregroundPID == workspace.frontmostApplication?.processIdentifier else {
+                        return response("window_snapshot_unavailable")
+                    }
+                    state.personalReceipt = nil
+                }
+                if mutation && !personalOpen && instance == nil { return response(operation == "close" ? "cleanup_instance_changed" : "disconnected") }
                 if mutation, let instance, ["close", "tab", "page"].contains(operation) {
                     let ref = payload["ref"] as? String ?? ""
                     guard ref.lowercased().hasPrefix(instance.uuidString.lowercased() + ".") else {
@@ -197,7 +209,7 @@ func run(_ request: [String: Any], id: String) throws -> [String: Any] {
                     }
                 }
                 if qualification { browserRequest["expires"] = leaseExpiry }
-                state.lease = IPC.Lease(id: id, profile: profile, instance: mutation ? instance : nil,
+                state.lease = IPC.Lease(id: id, profile: profile, instance: mutation && !personalOpen ? instance : nil,
                                         expires: leaseExpiry, request: qualification ? try IPC.json(browserRequest) : bytes,
                                         claim: nil, result: nil, qualificationArmID: armID)
                 prepared = qualification
@@ -240,7 +252,8 @@ func run(_ request: [String: Any], id: String) throws -> [String: Any] {
     return response(claimed && mutation ? uncertain : operation == "status" ? "disconnected" : "timeout")
 }
 
-func runFrontWindow(id: String, profile: UUID, browser: NSRunningApplication?, expires: Int64, deadline: TimeInterval, trace: Bool) -> [String: Any] {
+func runFrontWindow(id: String, profile: UUID, browser: NSRunningApplication?, expires: Int64, deadline: TimeInterval, trace: Bool,
+                    revision: UUID?) -> [String: Any] {
     func blocked(_ reason: IPC.FrontWindowBlock) -> [String: Any] { reason.response(id: id) }
     let uncertain: [String: Any] = ["v": IPC.version, "id": id, "status": "safari_window_unconfirmed"]
     let personal = profile == IPC.defaultProfile
@@ -472,6 +485,14 @@ func runFrontWindow(id: String, profile: UUID, browser: NSRunningApplication?, e
             focusOutcome = focus
             if personal {
                 guard focus == "restored" || focus == "already_safari" else { return uncertain }
+                guard let revision, let ref = answer["window_ref"] as? String else { return uncertain }
+                do {
+                    try IPC.access(root) { state, update in
+                        state.personalReceipt = IPC.State.PersonalReceipt(ref: ref, revision: revision, expires: IPC.now + 22000,
+                                                                         foregroundPID: binding.original.pid)
+                        update = true
+                    }
+                } catch { return uncertain }
                 // The tab proof comes from the credentialed round trip; native focus
                 // observation alone cannot establish Safari profile placement.
                 answer["personal_verified"] = true

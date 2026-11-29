@@ -87,7 +87,7 @@ function validPayload(operation, data) {
     !!data.source.trim() && data.source.length <= 8000 && !data.source.includes("\0");
   if (operation === "find") return only("url", "include_private") && !!httpURL(data.url) &&
     (!("include_private" in data) || data.include_private === true);
-  if (operation === "open") return only("url", "window_ref") && !!httpURL(data.url) && ref(data.window_ref);
+  if (operation === "open" || operation === "personal_bootstrap_open") return only("url", "window_ref") && !!httpURL(data.url) && ref(data.window_ref);
   if (operation === "front_open") return only("url") && !!httpURL(data.url);
   if (operation === "tab") return pinned() && only("ref", "expected_url", "kind", "url") &&
     ["navigate", "activate", "close"].includes(data.kind) && (data.kind === "navigate" ? !!httpURL(data.url) : !("url" in data));
@@ -649,6 +649,27 @@ async function open({url, window_ref}, expires) {
   finally { if (!keepLoad) initialLoad?.stop(); }
 }
 
+async function openPersonalBootstrap(payload, expires) {
+  if (enabledProfile !== defaultProfile || !defaultCapability || !bindingRevision) return {status: "window_snapshot_unavailable"};
+  const key = "personalBootstrapProof";
+  const {[key]: proof} = await browser.storage.local.get(key);
+  if (proof?.ref !== payload.window_ref || proof.revision !== bindingRevision || expired(proof.expires)) return {status: "window_snapshot_unavailable"};
+  await browser.storage.local.remove(key);
+  const selection = selectionEpoch, creation = windowCreationEpoch, activation = lastActivation;
+  const windows = await browser.windows.getAll({populate: true});
+  const window = Array.isArray(windows) && windows.length === 1 ? windows[0] : null;
+  const tab = window?.tabs?.length === 1 ? window.tabs[0] : null;
+  if (selection !== selectionEpoch || creation !== windowCreationEpoch || activation !== lastActivation ||
+      expired(expires) || expired(proof.expires) || !normal(window) || window.id !== proof.window ||
+      !windowTab(tab, window) || tab.id !== proof.tab || tab.active !== true ||
+      (tab.url && tab.url !== bootstrapURL) || (tab.pendingUrl && tab.pendingUrl !== bootstrapURL)) return {status: "window_snapshot_unavailable"};
+  personalBootstrap = {selection, window: window.id, tab: tab.id};
+  windowRefs.clear();
+  windowRefs.set(payload.window_ref, {window, selection, creation, bootstrap: true,
+    tabActivation: tabActivationEpoch, expires: proof.expires});
+  return open(payload, expires);
+}
+
 async function closeOwned({ref, ownership}, expires) {
   if (!ref.startsWith(instance + ".")) return {status: "cleanup_instance_changed"};
   const entry = refs.get(ref);
@@ -767,12 +788,13 @@ async function frontOpenRestore(expires, authorize, trace) {
         if (tab && isID(initial?.id) && initial.id !== tab.id) return rejected(512);
         // Safari may resolve windows.create before onCreated or before the tab is observable.
         if (windowCreationEpoch === creation + 1 && candidate?.focused === true && tab?.active === true) {
-          personalBootstrap = {selection, window: candidate.id, tab: tab.id};
           windowRefs.clear();
           windowSnapshotEpoch++;
           const window_ref = `${instance}.${crypto.randomUUID()}`;
-          windowRefs.set(window_ref, {window: candidate, selection, creation: windowCreationEpoch,
-            bootstrap: true, tabActivation: tabActivationEpoch, expires: Date.now() + 10000});
+          if (!bindingRevision) return rejected(1);
+          await browser.storage.local.set({personalBootstrapProof: {ref: window_ref, revision: bindingRevision,
+            window: candidate.id, tab: tab.id, expires: Date.now() + 25000}});
+          if (selectionBlock() || windowCreationEpoch !== creation + 1) return rejected(1);
           return {status: "safari_window_candidate", window_ref,
             ...(trace ? {trace_stage: "packaged_candidate", trace_checks: 0} : {})};
         }
@@ -927,7 +949,7 @@ async function runBackgroundJS(source) {
 function uncertainStatus(operation, payload) {
   if (operation === "front_open_restore") return "safari_window_unconfirmed";
   if (operation === "qualify_window") return "unconfirmed";
-  if (operation === "open") return "open_unconfirmed";
+  if (operation === "open" || operation === "personal_bootstrap_open") return "open_unconfirmed";
   if (operation === "close") return "cleanup_unconfirmed";
   if (operation === "tab" || operation === "front_open" || operation === "run_background_js" || (operation === "page" && pageWrites.has(payload?.kind))) return "action_unconfirmed";
   return null;
@@ -956,6 +978,7 @@ async function execute(request, armID, authorize) {
   if (operation === "read") return read(payload, expires);
   if (operation === "close") return closeOwned(payload, expires);
   if (operation === "open") return open(payload, expires);
+  if (operation === "personal_bootstrap_open") return openPersonalBootstrap(payload, expires);
   return find(payload, expires);
 }
 

@@ -36,6 +36,7 @@ async function harness({windows = [], grant = true, privateAccess = false, ignor
   const requestStart = events(), requestRedirect = events(), requestDone = events(), requestError = events();
   let deferredCreated, populatedSnapshots = 0;
   const profile = personal ? "00000000-0000-0000-0000-000000000001" : randomUUID();
+  const storage = {};
   const window = () => windows[0];
   const browser = {
     runtime: {id: "extension", getURL: name => `safari-extension://test/${name}`, onMessage: events(),
@@ -48,7 +49,8 @@ async function harness({windows = [], grant = true, privateAccess = false, ignor
     extension: {inIncognitoContext: false, isAllowedIncognitoAccess: checkPrivate || (async () => privateAccess)},
     permissions: {contains: checkGrant || (async () => grant)},
     storage: {local: {get: async () => ({enabledProfile: initiallySelected ? profile : undefined,
-      ...(personal ? {defaultCapability: randomUUID()} : {})}), set: async () => {}, remove: async () => {}}},
+      ...(personal ? {defaultCapability: randomUUID()} : {}), ...storage}), set: async data => Object.assign(storage, data),
+      remove: async key => { delete storage[key]; }}},
     tabs: {onRemoved, onActivated, onUpdated, onReplaced, onDetached, onAttached,
       get: async id => window()?.tabs.find(tab => tab.id === id),
       create: async ({url: target, active, windowId}) => {
@@ -150,8 +152,12 @@ async function harness({windows = [], grant = true, privateAccess = false, ignor
   await vm.runInContext("ready", context);
   const execute = vm.runInContext("execute", context);
   return {call: (operation, payload) => execute({operation, payload, expires: now + 10000}),
-    restore: () => execute({operation: "front_open_restore", payload: {}, expires: now + 10000}, undefined,
-      async () => ({status: "front_window_authorized", expires: now + 250})),
+    restore: () => {
+      vm.runInContext(`bindingRevision = ${JSON.stringify(binding)}`, context);
+      return execute({operation: "front_open_restore", payload: {}, expires: now + 10000}, undefined,
+        async () => ({status: "front_window_authorized", expires: now + 250}));
+    },
+    resetBootstrapMemory: () => vm.runInContext("personalBootstrap = undefined; windowRefs.clear()", context),
     poll: () => vm.runInContext("poll(enabledProfile)", context),
     closeWindows: () => { windows = []; },
     fireFocus: id => onFocusChanged.fire(id),
@@ -568,9 +574,10 @@ test("Personal creates a neutral window and opens only with its one-use proof af
   assert.equal(candidate.status, "safari_window_candidate");
   assert.equal(b.windowCreates[0].url, "about:blank");
   b.fireFocus(-1);
+  b.resetBootstrapMemory();
   const payload = {url, window_ref: candidate.window_ref};
-  assert.equal((await b.call("open", payload)).status, "ok");
-  assert.equal((await b.call("open", payload)).status, "window_snapshot_unavailable");
+  assert.equal((await b.call("personal_bootstrap_open", payload)).status, "ok");
+  assert.equal((await b.call("personal_bootstrap_open", payload)).status, "window_snapshot_unavailable");
   assert.equal(b.counters().creates, 1);
 });
 

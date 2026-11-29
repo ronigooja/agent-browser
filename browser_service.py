@@ -218,8 +218,9 @@ class BrowserService:
             return dict(snapshot, status=failure)
         return self.open_in_window(browser, url, window_ref)
 
-    def open_in_window(self, browser, url, window_ref):
-        reply = self.request(browser, "open", {"url": url, "window_ref": window_ref})
+    def open_in_window(self, browser, url, window_ref, *, personal_bootstrap=False):
+        operation = "personal_bootstrap_open" if personal_bootstrap else "open"
+        reply = self.request(browser, operation, {"url": url, "window_ref": window_ref}, 19 if personal_bootstrap else REQUEST_TIMEOUT)
         if reply["status"] == "ok" and reply.get("created") is not True:
             return {"status": "browser_error"}
         return reply
@@ -377,7 +378,7 @@ class BrowserService:
                     if failure:
                         return failure
                     # Use only the bound bootstrap ref, not a newly selected window.
-                    opened = self.open_in_window(browser, url, window_ref)
+                    opened = self.open_in_window(browser, url, window_ref, personal_bootstrap=True)
                     if opened["status"] in WINDOW_SELECTION_BLOCKERS:
                         return result(opened["status"], browser, "A Personal window was verified, but the background open could not verify an eligible window. Inspect Safari; no further restore was attempted.")
                 if opened["status"] != "ok":
