@@ -227,7 +227,7 @@ class BrowserService:
 
     def restore_safari_for_read(self):
         """Attempt a neutral Personal window once; return its verified ref or a blocker."""
-        reply = self.request("safari", "personal_open_restore", {})
+        reply = self.request("safari", "personal_open_restore", {}, 8)
         status, ref = reply["status"], reply.get("window_ref")
         if (status == "safari_window_candidate" and reply.get("personal_verified") is True
                 and reply.get("focus") in ("restored", "already_safari")

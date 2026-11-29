@@ -79,11 +79,25 @@ func run(_ request: [String: Any], id: String) throws -> [String: Any] {
     let frontPID = workspace.frontmostApplication?.processIdentifier
     let safariPID = browser?.processIdentifier ?? 0
     let focus = FocusEvidence()
+    let personalFocus = FrontWindowEvents()
+    var personalResultChecked = false
+    let personalBinding: FrontBinding? = personalOpen ? {
+        guard let original = RunningProcess(workspace.frontmostApplication), let safari = RunningProcess(browser),
+              let console = currentConsole() else { return nil }
+        return FrontBinding(original: original, safari: safari, console: console)
+    }() : nil
+    if personalOpen && personalBinding == nil { return response("window_snapshot_unavailable") }
+    let personalConsoleObservers = personalOpen ? [NSWorkspace.sessionDidResignActiveNotification,
+                                                    NSWorkspace.sessionDidBecomeActiveNotification].map { name in
+        workspace.notificationCenter.addObserver(forName: name, object: nil, queue: nil) { _ in personalFocus.markConsoleChange() }
+    } : []
+    defer { for observer in personalConsoleObservers { workspace.notificationCenter.removeObserver(observer) } }
     var observer: NSObjectProtocol?
     if backgroundMutation || capture || qualification {
         observer = workspace.notificationCenter.addObserver(
             forName: NSWorkspace.didActivateApplicationNotification, object: nil, queue: nil
         ) { note in
+            if personalOpen { personalFocus.recordActivation(RunningProcess(note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication)) }
             if capture || qualification { focus.mark() }
             else if let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication,
                app.bundleIdentifier == "com.apple.Safari" { focus.mark() }
@@ -100,6 +114,15 @@ func run(_ request: [String: Any], id: String) throws -> [String: Any] {
 
     func checkedResult(_ data: Data) throws -> [String: Any] {
         let result = try IPC.object(data)
+        if let personalBinding {
+            personalResultChecked = true
+            let observed = personalFocus.snapshot()
+            if !observed.consoleChanged, observed.activations.isEmpty, personalBinding.foregroundBlock == nil { return result }
+            let handback = restoreFrontWindow(binding: personalBinding, events: personalFocus, deadline: deadline, expires: expires,
+                                              verifyProcesses: true)
+            guard handback == "restored" || handback == "already_safari" else { return response(uncertain) }
+            return result
+        }
         if qualification {
             let answer = IPC.qualificationAnswer(result, id: id)
             if answer["status"] as? String == "candidate_observed", qualificationBackgroundBlock() != nil {
@@ -129,6 +152,12 @@ func run(_ request: [String: Any], id: String) throws -> [String: Any] {
     var published = false
     var prepared = false
     var publishedExpiry = expires
+    defer {
+        if published, !personalResultChecked, let personalBinding {
+            _ = restoreFrontWindow(binding: personalBinding, events: personalFocus, deadline: deadline + 0.2,
+                                   expires: expires + 200, verifyProcesses: true)
+        }
+    }
     func live() -> Bool { ProcessInfo.processInfo.systemUptime < deadline && IPC.now < publishedExpiry }
     func clearLease() {
         for _ in 0..<8 {
@@ -195,7 +224,9 @@ func run(_ request: [String: Any], id: String) throws -> [String: Any] {
                     guard Set(payload.keys) == ["url", "window_ref"], let ref = payload["window_ref"] as? String,
                           let receipt = state.personalReceipt, receipt.expires > IPC.now,
                           receipt.revision == binding.2.revision, receipt.ref == ref,
-                          receipt.foregroundPID == workspace.frontmostApplication?.processIdentifier else {
+                          receipt.foregroundPID == workspace.frontmostApplication?.processIdentifier,
+                          let personalBinding, personalBinding.foregroundBlock == nil,
+                          personalFocus.snapshot().activations.isEmpty, !personalFocus.snapshot().consoleChanged else {
                         return response("window_snapshot_unavailable")
                     }
                     state.personalReceipt = nil
