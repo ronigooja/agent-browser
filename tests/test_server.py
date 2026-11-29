@@ -88,6 +88,15 @@ class Fake:
         self.opened = {"status": "ok", "created": True, "tab": tab(url=url), "ownership": ownership}
 
 
+def calls_of(backend):
+    """Operations with consecutive identical reads collapsed: a created page is re-read until its text settles."""
+    calls = []
+    for op, data, _ in backend.calls:
+        if not (calls and calls[-1] == (op, data) and op == "read"):
+            calls.append((op, data))
+    return calls
+
+
 class Clock:
     now = 100.0
 
@@ -172,7 +181,7 @@ class ServerTest(unittest.TestCase):
                 backend.window_snapshot = windows
                 output = self.read(browser)
                 self.assertEqual((output["status"], output["tab_disposition"]), ("ok", "created"))
-                self.assertEqual([(op, data) for op, data, _ in backend.calls], [
+                self.assertEqual(calls_of(backend), [
                     ("status", {}), ("find", {"url": URL}), ("window_snapshot", {}),
                     ("open", {"url": URL, "window_ref": expected}),
                     ("read", {"ref": tab()["ref"], "expected_url": URL}),
@@ -251,7 +260,7 @@ class ServerTest(unittest.TestCase):
                 output = self.read("safari")
                 self.assertEqual((output["status"], output["tab_disposition"]), ("ok", "created"))
                 self.assertNotIn("cleanup_token", output)
-                self.assertEqual([(op, data) for op, data, _ in self.safari.calls], [
+                self.assertEqual(calls_of(self.safari), [
                     ("status", {}), ("find", {"url": URL}), ("window_snapshot", {}),
                     ("personal_open_target_restore", {"url": URL}),
                     ("read", {"ref": tab()["ref"], "expected_url": URL}),
@@ -350,7 +359,7 @@ class ServerTest(unittest.TestCase):
         self.chrome.state = "disconnected"
         self.chrome.wake_state = "ok"
         self.assertEqual(self.read()["status"], "ok")
-        self.assertEqual([(op, data) for op, data, _ in self.chrome.calls], [
+        self.assertEqual(calls_of(self.chrome), [
             ("status", {}), ("wake", {}), ("find", {"url": URL}),
             ("read", {"ref": tab()["ref"], "expected_url": URL}),
         ])
@@ -473,6 +482,29 @@ class ServerTest(unittest.TestCase):
         start = self.clock.now
         self.assertEqual(self.read(wait_for_selector="main a")["status"], "content_not_ready")
         self.assertEqual(self.clock.now - start, 8)
+
+    def test_created_page_is_returned_after_its_text_stops_changing(self):
+        shell, posts = "Profile\nTerms", "Profile\nA post\nAnother post"
+        page = lambda text: {"status": "ok", "final_url": URL, "text": text}
+        self.chrome.created()
+        self.chrome.pages = [page(shell), page(shell), page(posts), page(posts), page(posts), page(posts), page(posts)]
+        output = self.read()
+        self.assertEqual((output["status"], output["text"]), ("ok", posts))
+        # A page that never settles returns its last text at the content deadline.
+        self.chrome.created()
+        self.chrome.pages = [page(f"text {i}") for i in range(100)]
+        start = self.clock.now
+        output = self.read()
+        self.assertEqual(output["status"], "ok")
+        self.assertLessEqual(self.clock.now - start, 8)
+        self.assertTrue(output["text"].startswith("text "))
+        # An existing tab and an explicit wait selector are never delayed.
+        self.chrome.tabs = [tab()]
+        self.chrome.pages = [page(shell), page(posts)]
+        self.assertEqual(self.read()["text"], shell)
+        self.chrome.created()
+        self.chrome.pages = [page(shell), page(posts)]
+        self.assertEqual(self.read(wait_for_selector="main")["text"], shell)
 
     def test_passive_challenge_waits_on_same_guard_then_rechecks(self):
         self.chrome.pages = [{"status": "passive_challenge"}] * 12 + [{"status": "verification_required"}]
@@ -693,7 +725,7 @@ class ServerTest(unittest.TestCase):
                     backend.tabs = []
                     backend.opened = {"status": "ok", "created": True, "redirect_tracking": True,
                                       "tab": tab(url=final), "ownership": "owned"}
-                    backend.pages = [{"status": "ok", "final_url": final, "text": "Destination", "redirected": verified}]
+                    backend.pages = [{"status": "ok", "final_url": final, "text": "Destination", "redirected": verified}] * 8
                     result = self.read(browser)
                     self.assertEqual(backend.calls[-1][1], {"ref": tab()["ref"], "expected_url": URL, "follow_redirects": True})
                     if verified:

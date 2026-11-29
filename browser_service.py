@@ -11,6 +11,7 @@ from browser_policy import (BROWSERS, MODES, POLICIES, QUERY_RETRY, clipped, pag
 REQUEST_TIMEOUT = 5
 CONTENT_TIMEOUT = 8
 PASSIVE_TIMEOUT = 600
+SETTLE_TIME = 1.5
 TAB_LIMIT = 128
 BLOCKERS = {
     "extension_required": "Ask whether the user wants to set up the selected browser extension. Never install automatically.",
@@ -430,6 +431,7 @@ class BrowserService:
         payload.update({key: args[key] for key in ("selector", "wait_for_selector", "include_links") if key in args})
         content_deadline = self.clock() + CONTENT_TIMEOUT
         passive_deadline = None
+        settled = latest = None
         deadline = content_deadline
         while True:
             page = self.request(browser, "read", payload, min(REQUEST_TIMEOUT, max(0.001, deadline - self.clock())))
@@ -469,7 +471,18 @@ class BrowserService:
                         return result(status, browser, PAGE_MESSAGES[status])
                     deadline, interval = content_deadline, 0.25
                 else:
-                    return result("ok", browser, **fields, **({"redirected": True} if verified_redirect else {}))
+                    final = result("ok", browser, **fields, **({"redirected": True} if verified_redirect else {}))
+                    if not created or "wait_for_selector" in args:
+                        return final
+                    # A page this read just created may still be rendering. Without a selector to wait for,
+                    # return once its visible text stops changing, or the last text at the content deadline.
+                    now = self.clock()
+                    if settled is None or settled[0] != fields.get("text"):
+                        settled = (fields.get("text"), now)
+                    elif now - settled[1] >= SETTLE_TIME:
+                        return final
+                    latest = final
+                    deadline, interval = content_deadline, 0.5
             elif status == "passive_challenge":
                 if passive_deadline is None:
                     passive_deadline = self.clock() + PASSIVE_TIMEOUT
@@ -484,11 +497,15 @@ class BrowserService:
                 return blocker(browser, page)
             remaining = deadline - self.clock()
             if remaining <= 0:
+                if latest is not None and status == "ok":
+                    return latest
                 if status == "target_changed":
                     return read_mismatch(browser, page, "document_url_changed", observed, payload["expected_url"])
                 return result(status, browser, PAGE_MESSAGES[status])
             self.sleep(min(interval, remaining))
             if self.clock() >= deadline:
+                if latest is not None and status == "ok":
+                    return latest
                 if status == "target_changed":
                     return read_mismatch(browser, page, "document_url_changed", observed, payload["expected_url"])
                 return result(status, browser, PAGE_MESSAGES[status])
