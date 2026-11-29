@@ -312,8 +312,17 @@ class BrowserOperations:
                     return self.fail(browser, "action_unconfirmed" if action in PAGE_WRITES else "target_changed")
                 fields = ("title", "ready_state", "challenge", "text", "links", "html", "elements", "truncated",
                           "next_offset", "matched", "performed", "action")
+                scroll = reply.get("scroll")
+                details = {}
+                if (action == "scroll" and isinstance(scroll, dict) and set(scroll) == {"before", "after", "moved", "visibility"}
+                        and all(value is None or (type(value) in (int, float) and -1e9 <= value <= 1e9)
+                                for value in (scroll["before"], scroll["after"]))
+                        and scroll["visibility"] in ("visible", "hidden", "unknown")):
+                    before, after = scroll["before"], scroll["after"]
+                    moved = None if before is None or after is None else before != after
+                    details["scroll"] = dict(scroll, moved=moved)
                 return result("ok", browser, final_url=target.tab.url,
-                              **{key: reply[key] for key in fields if key in reply})
+                              **{key: reply[key] for key in fields if key in reply}, **details)
             remaining = deadline - self.service.clock()
             if action != "wait" or status not in ("content_not_ready", "page_loading") or remaining <= 0:
                 return self.failed_reply(browser, reply, write=action in PAGE_WRITES)

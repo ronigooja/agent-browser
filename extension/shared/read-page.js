@@ -119,13 +119,19 @@ function readPage(options) {
       return result('ok', {crop:{x,y,width:right-x,height:bottom-y,viewport_width:width,viewport_height:height}});
     }
     function scroll(target) {
+      const scroller = target === window ? document.scrollingElement : target;
+      const position = () => Number.isFinite(scroller?.scrollTop) ? scroller.scrollTop : null;
+      const before = position();
       if (options.direction === 'top' || options.direction === 'bottom') {
-        const bottom = target === window ? document.scrollingElement?.scrollHeight : target.scrollHeight;
+        const bottom = scroller?.scrollHeight;
         target.scrollTo({top:options.direction === 'top' ? 0 : bottom, behavior:'instant'});
       } else if (options.direction === 'by' && Number.isInteger(options.pixels)) {
         target.scrollBy(0,options.pixels);
       } else return result('action_unavailable');
-      return result('ok');
+      const after = position();
+      const visibility = document.visibilityState;
+      return result('ok', {scroll: {before, after, moved:before === null || after === null ? null : before !== after,
+        visibility:visibility === 'visible' || visibility === 'hidden' ? visibility : 'unknown'}});
     }
     if (kind === 'snapshot') {
       const key = '__agentBrowserPageOperationRefs';

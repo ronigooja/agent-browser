@@ -35,6 +35,19 @@ test('serialized operation gates before actions', () => {
   assert.equal(p.node.clicked, undefined);
 });
 
+test('scroll reports actual DOM movement, not just successful dispatch', () => {
+  const p = setup();
+  const scroller = {scrollTop: 0, scrollHeight: 900};
+  p.document.scrollingElement = scroller;
+  p.document.visibilityState = 'hidden';
+  p.context.scrollTo = ({top}) => { scroller.scrollTop = Math.min(top, 500); };
+  const down = () => JSON.parse(JSON.stringify(p.run({kind: 'scroll', direction: 'bottom'}).scroll));
+  assert.deepEqual(down(), {before: 0, after: 500, moved: true, visibility: 'hidden'});
+  assert.deepEqual(down(), {before: 500, after: 500, moved: false, visibility: 'hidden'});
+  p.document.scrollingElement = undefined;
+  assert.deepEqual(down(), {before: null, after: null, moved: null, visibility: 'hidden'});
+});
+
 test('snapshot refs identify the original connected element', () => {
   const p = setup();
   const ref = p.run({kind:'snapshot'}).elements[0].ref;

@@ -138,6 +138,17 @@ class BrowserOperationTest(unittest.TestCase):
                 self.page(action, ref, **fields)
         self.assertEqual(len(self.backend.calls), before)
 
+    def test_scroll_returns_only_bounded_measurements_for_scroll_actions(self):
+        ref = self.target()
+        scroll = {"before": 0, "after": 120.5, "moved": False, "visibility": "hidden"}
+        self.backend.replies["page"]["scroll"] = scroll
+        self.assertEqual(self.page("scroll", ref, direction="bottom")["scroll"], dict(scroll, moved=True))
+        self.assertNotIn("scroll", self.page("info", ref))
+        for invalid in (dict(scroll, after=float("nan")), dict(scroll, before=True), dict(scroll, visibility="other"),
+                        dict(scroll, extra="ignored")):
+            self.backend.replies["page"]["scroll"] = invalid
+            self.assertNotIn("scroll", self.page("scroll", ref, direction="bottom"))
+
     def test_cross_origin_navigation_requires_reconfirmation(self):
         ref = self.target()
         destination = "https://other.example/detail"
