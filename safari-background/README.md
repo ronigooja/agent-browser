@@ -33,7 +33,7 @@ For an explicitly approved update, replace the existing signed app with the matc
 
 To clear the saved profile as well, choose **Disconnect** in the popup before uninstalling. In Safari Settings → Extensions, select Agent Browser and click **Uninstall**. If Safari says the extension is part of `AgentBrowserSafari`, follow its Finder prompt to move the companion app to Trash. Return to Safari and verify the extension is absent from every named profile where it was enabled.
 
-If the companion remains after verified browser removal, `setup_extension` with `action: "cleanup_uninstall"` can move the default app to Trash after the user confirms removal and approves cleanup. Set `AGENT_BROWSER_SAFARI_TEAM_ID` to the Apple Team ID from the trusted signing configuration, not the app being removed. Cleanup verifies the host and nested extension and leaves App Group data, profile settings, and custom companion paths untouched. Clear obsolete MCP environment entries after cleanup.
+If the companion remains after verified browser removal, review the intended app in Finder and move it to Trash manually. Leave App Group data and browser profile settings untouched. Clear obsolete MCP environment entries after removal.
 
 ## Internal adapter contract
 

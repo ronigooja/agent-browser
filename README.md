@@ -21,7 +21,7 @@ Replace any registration that still points to the removed executable. There is n
 
 Each extension needs one broad HTTP(S) authorization for unattended reading, including logged-in pages. Do not request per-site permission in response to a read. If browser settings withhold access or the connection fails, stop and report it rather than changing browser or opening a foreground tab.
 
-To uninstall, use `setup_extension` with `action: "uninstall"` after approval. Chrome requests self-removal; verify the result in the Extensions settings of every profile where it was loaded. A disconnect is not proof of removal. `cleanup_uninstall` moves recognized installation files to Trash after explicit confirmation; see the [Safari cleanup requirements](safari-background/README.md#removal-assistance).
+Uninstall manually in the intended browser's extension settings (`chrome://extensions/` in Chrome, [Safari removal instructions](safari-background/README.md#removal-assistance)). Verify removal in every affected profile; a disconnect is not proof. Review and move only intended installation files to Trash yourself.
 
 Chrome public-background reads can reconnect a verified running, windowless Chrome without sending a URL during recovery. If Quartz cannot distinguish internal surfaces from browser windows, confirmation requires existing macOS Accessibility access; no permission prompt is issued.
 

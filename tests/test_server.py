@@ -60,8 +60,6 @@ class Fake:
                 "status": "ok", "text": "Visible page text", "final_url": payload["expected_url"]}
         if operation == "close":
             return {"status": self.closed}
-        if operation == "uninstall":
-            return {"status": getattr(self, "uninstall_status", "uninstall_unverified")}
         if operation == "qualify_window":
             return {"status": getattr(self, "qualification_status", "candidate_observed"), "cleanup_token": "not-a-grant",
                     **getattr(self, "qualification_fields", {})}
@@ -524,47 +522,15 @@ class ServerTest(unittest.TestCase):
         self.assertEqual(len(output["links"]), 25)
         self.assertNotIn("private", output)
 
-    def test_uninstall_requires_consent_and_does_not_claim_disconnection_as_proof(self):
-        self.assertEqual(self.setup("uninstall")["status"], "consent_required")
-        self.assertEqual(self.chrome.calls, [])
-        self.assertEqual(self.setup("uninstall", approved=True)["status"], "uninstall_unconfirmed")
-        self.assertEqual([call[0] for call in self.chrome.calls], ["uninstall"])
-        self.assertEqual(self.setup("uninstall", browser="safari", approved=True)["status"], "manual_uninstall_required")
-        self.assertEqual(self.safari.calls, [])
-        self.chrome.uninstall_status = "ambiguous"
-        refused = self.setup("uninstall", approved=True)
-        self.assertEqual(refused["status"], "extension_ambiguous")
-        self.assertIn("No uninstall request was sent", refused["message"])
-        self.chrome.uninstall_status = "uninstall_rejected"
-        self.assertEqual(self.setup("uninstall", approved=True)["status"], "uninstall_rejected")
-
-    def test_uninstall_cleanup_requires_confirmation_and_no_live_connection(self):
-        with patch("browser_setup.cleanup_installation", return_value={"moved": [], "errors": []}) as cleanup:
-            self.assertEqual(self.setup("cleanup_uninstall", approved=True)["status"], "consent_required")
-            self.assertEqual(self.setup("cleanup_uninstall", approved=True, removal_confirmed=True)["status"], "cleanup_refused")
-            cleanup.assert_not_called()
-            self.chrome.state = "disconnected"
-            self.assertEqual(self.setup("cleanup_uninstall", approved=True, removal_confirmed=True)["status"], "cleanup_complete")
-            cleanup.assert_called_once_with("chrome")
-
-    def test_safari_uninstall_cleanup_requires_removal_and_permitted_connection_state(self):
-        def request(**args):
-            return self.setup("cleanup_uninstall", browser="safari", **args)
-
-        with patch("browser_setup.cleanup_installation", return_value={"moved": [], "errors": []}) as cleanup:
-            self.assertEqual(request(approved=True)["status"], "consent_required")
-            self.assertEqual(self.safari.calls, [])
-            for status in ("ok", "site_access_required", "private_access_enabled_or_unverified", "timeout"):
-                self.safari.state = status
-                self.assertEqual(request(approved=True, removal_confirmed=True)["status"], "cleanup_refused")
-            cleanup.assert_not_called()
-            self.safari.state = "disconnected"
-            self.assertEqual(request(approved=True, removal_confirmed=True)["status"], "cleanup_complete")
-            cleanup.assert_called_once_with("safari")
-            cleanup.reset_mock()
-            self.safari.state = "profile_required"
-            self.assertEqual(request(approved=True, removal_confirmed=True)["status"], "cleanup_complete")
-            cleanup.assert_called_once_with("safari")
+    def test_legacy_uninstall_calls_never_dispatch_removal_or_cleanup(self):
+        for browser in ("chrome", "safari"):
+            for action in ("uninstall", "cleanup_uninstall"):
+                for fields in ({}, {"approved": True}, {"approved": True, "removal_confirmed": True, "profile": "Profile 20"}):
+                    with self.subTest(browser=browser, action=action, fields=fields):
+                        reply = self.setup(action, browser=browser, **fields)
+                        self.assertEqual(reply["status"], "manual_uninstall_required")
+                        self.assertIn("No removal or cleanup was dispatched", reply["message"])
+        self.assertEqual((self.chrome.calls, self.safari.calls), ([], []))
 
     def test_safari_qualification_explicitly_approved_and_never_owns_the_fixture(self):
         self.assertEqual(self.setup("qualify_window", browser="safari")["status"], "consent_required")
@@ -812,6 +778,10 @@ class ServerTest(unittest.TestCase):
                            if tool["name"] == "browser_page")
         self.assertTrue({"click", "press", "submit"}.isdisjoint(page_fields["action"]["enum"]))
         self.assertTrue({"approved", "key"}.isdisjoint(page_fields))
+        setup_fields = next(tool["inputSchema"]["properties"] for tool in replies[-1]["result"]["tools"]
+                            if tool["name"] == "setup_extension")
+        self.assertTrue({"uninstall", "cleanup_uninstall"}.isdisjoint(setup_fields["action"]["enum"]))
+        self.assertNotIn("removal_confirmed", setup_fields)
 
         instructions = replies[3]["result"]["instructions"]
         self.assertIn("No separate permission prompt is needed for this read", instructions)

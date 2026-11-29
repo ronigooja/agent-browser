@@ -3,7 +3,6 @@
 import time
 
 from browser_policy import BROWSERS, clipped, result, token_valid
-from browser_removal import cleanup as cleanup_installation
 from browser_service import Capabilities, blocker
 
 
@@ -53,26 +52,30 @@ class Setup:
 
     def call(self, args, scope):
         allowed = {"check": set(), "prepare": {"approved", "update"}, "install": {"grant", "profile"},
-                   "uninstall": {"approved"}, "cleanup_uninstall": {"approved", "removal_confirmed"},
                    "qualify_window": {"approved"}, "qualify_window_diagnose": set(),
                    "front_open_restore": {"approved"}}
         if not isinstance(args, dict) or args.get("browser") not in BROWSERS:
             raise ValueError("Choose safari or chrome for setup_extension.")
         browser, action = args["browser"], args.get("action")
+        if action == "uninstall" or action == "cleanup_uninstall":
+            instructions = ("Remove Agent Browser in the intended profile at chrome://extensions/. A disconnect is not proof of removal."
+                            if browser == "chrome" else
+                            "Remove Agent Browser in Safari Settings > Extensions. Follow Safari's Finder prompt if shown.")
+            return result("manual_uninstall_required", browser, instructions +
+                          " Verify removal in every affected profile. In Finder, review and move only the intended installation files to Trash yourself. No removal or cleanup was dispatched.")
         if not isinstance(action, str) or action not in allowed or args.keys() - allowed[action] - {"action", "browser"}:
             raise ValueError("Invalid action or arguments for setup_extension.")
         if action in ("qualify_window", "qualify_window_diagnose", "front_open_restore") and browser != "safari":
             raise ValueError("This window action is only for Safari.")
-        if browser == "safari" and action not in ("check", "uninstall", "cleanup_uninstall", "qualify_window", "front_open_restore") and (action == "install" or {"approved", "update"} & args.keys()):
+        if browser == "safari" and action not in ("check", "qualify_window", "front_open_restore") and (action == "install" or {"approved", "update"} & args.keys()):
             raise ValueError("Safari setup is manual; use check for production setup guidance.")
         if action == "prepare" and any(type(args.get(key, False)) is not bool for key in ("approved", "update")):
             raise ValueError("approved and update must be booleans.")
         if action == "install" and (not token_valid(args.get("grant")) or (
                 "profile" in args and not profile_directory(args["profile"]))):
             raise ValueError("Use the grant and profile returned by prepare.")
-        if action in ("uninstall", "cleanup_uninstall", "qualify_window", "front_open_restore") and any(
-                type(args.get(key, False)) is not bool for key in ("approved", "removal_confirmed")):
-            raise ValueError("Approval and removal confirmation must be booleans.")
+        if action in ("qualify_window", "front_open_restore") and type(args.get("approved", False)) is not bool:
+            raise ValueError("Approval must be a boolean.")
         try:
             if action == "front_open_restore":
                 return self.front_open_restore(args.get("approved", False))
@@ -80,10 +83,6 @@ class Setup:
                 return self.diagnose_window()
             if action == "qualify_window":
                 return self.qualify_window(args.get("approved", False))
-            if action == "cleanup_uninstall":
-                return self.cleanup_uninstall(browser, args.get("approved", False), args.get("removal_confirmed", False))
-            if action == "uninstall":
-                return self.uninstall(browser, args.get("approved", False))
             if action == "check" or browser == "safari":
                 return self.check(browser)
             if action == "prepare":
@@ -138,41 +137,6 @@ class Setup:
         if status in ("extension_disconnected", "extension_required", "permission_required", "profile_required", "binding_unavailable", "busy"):
             return blocker("safari", reply)
         return result("safari_window_unconfirmed", "safari", "Could not verify the window outcome. Inspect Safari; no retry was sent.")
-
-    def uninstall(self, browser, approved):
-        if not approved:
-            return result("consent_required", browser, "Ask before uninstalling Agent Browser. Identify the intended browser profile first.")
-        if browser == "safari":
-            return result("manual_uninstall_required", browser,
-                          "To clear the saved profile, choose Disconnect in the Agent Browser toolbar popup before uninstalling. In Safari > Settings > Extensions, select Agent Browser and click Uninstall. Follow Safari’s Finder prompt if it asks to remove the companion app, then verify removal in every affected profile. If the default companion remains, confirm removal and approve cleanup_uninstall. No local files or settings were changed.")
-        reply = self.service.request(browser, "uninstall")
-        status = reply["status"]
-        if status in ("ok", "uninstall_requested", "uninstall_unverified", "uninstall_unconfirmed", "action_unconfirmed", "timeout", "browser_error"):
-            return result("uninstall_unconfirmed", browser,
-                          "Chrome removal could not be verified. Check Agent Browser is gone from the intended profile at chrome://extensions/. Do not retry automatically. Native host files were retained.")
-        if status == "extension_ambiguous":
-            return result(status, browser, "Multiple Chrome extensions are connected. No uninstall request was sent. Disconnect all profiles except the intended one, then check again.")
-        if status == "uninstall_unavailable":
-            return result(status, browser, "Chrome did not offer self-removal. Remove Agent Browser manually at chrome://extensions/ in the intended profile.")
-        if status == "uninstall_rejected":
-            return result(status, browser, "Chrome rejected the self-removal request. Check the intended profile at chrome://extensions/ before taking further action. Native host files were retained.")
-        return blocker(browser, reply)
-
-    def cleanup_uninstall(self, browser, approved, confirmed):
-        if not (approved and confirmed):
-            return result("consent_required", browser, "Ask the user to confirm they removed Agent Browser in every profile that had it and approve moving its local files to Trash.")
-        reply = self.service.request(browser, "status")
-        # This is a veto, not evidence of removal. Status can show a connected
-        # extension even when permission/profile gates refuse ordinary reads.
-        offline = {"extension_disconnected", "extension_pending", "extension_required"}
-        if browser == "safari":
-            offline.add("profile_required")
-        if reply["status"] not in offline or reply.get("update_required") is True:
-            return result("cleanup_refused", browser, "The current browser connection state does not permit cleanup. No files were moved.")
-        outcome = cleanup_installation(browser)
-        moved, errors = outcome["moved"], outcome["errors"]
-        status = "cleanup_partial" if moved and errors else "cleanup_refused" if errors else "cleanup_complete"
-        return result(status, browser, moved=moved, errors=errors)
 
     def pending(self, backend, profile=None, update=False):
         instructions = backend.loading_instructions()
