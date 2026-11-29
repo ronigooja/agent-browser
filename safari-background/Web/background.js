@@ -45,7 +45,9 @@ let positiveWindowFocusEpoch = 0;
 const windowRefs = new Map();
 let windowSnapshotEpoch = 0;
 let personalBootstrap;
-const bootstrapURL = ref => `${browser.runtime.getURL("focus-window.html")}#${ref}`;
+// Safari can replace a window containing only an extension page with the Start Page
+// on activation. This fixed HTTPS page keeps the marker in a local-only fragment.
+const bootstrapURL = ref => `https://example.com/#agent-browser-personal-${ref}`;
 
 function forgetBootstrap(id) {
   if (personalBootstrap?.tab === id) personalBootstrap = undefined;

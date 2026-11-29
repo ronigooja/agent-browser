@@ -574,7 +574,7 @@ test("Personal creates a neutral window and opens only with its one-use proof af
   const b = await harness({personal: true, delayedWindowCreated: true});
   const candidate = await b.restore();
   assert.equal(candidate.status, "safari_window_candidate");
-  assert.equal(b.windowCreates[0].url, `safari-extension://test/focus-window.html#${candidate.window_ref}`);
+  assert.equal(b.windowCreates[0].url, `https://example.com/#agent-browser-personal-${candidate.window_ref}`);
   b.fireFocus(-1);
   b.resetBootstrapMemory();
   b.renumberWindows();
