@@ -256,7 +256,10 @@ def request(operation, payload, timeout):
                     "status": "disconnected", "update_required": True}
             if operation == "uninstall" and reply["status"] in ("uninstall_dispatched", "uninstall_unverified"):
                 return {"status": "uninstall_unverified"}
-            return {key: value for key, value in reply.items() if key not in ("v", "id")}
+            if operation == "status" and reply["status"] == "ok" and running_update_required(reply.get("version")):
+                # A connected extension that predates this plugin version, or reports none, must be updated.
+                return {"status": "disconnected", "update_required": True}
+            return {key: value for key, value in reply.items() if key not in ("v", "id", "version")}
     except AmbiguousConnection:
         return {"status": "cleanup_unconfirmed" if operation == "close" else "ambiguous"}
     except (OSError, EOFError, ValueError, RecursionError) as error:
@@ -322,6 +325,15 @@ def staged_update_required():
         return current != installed or not (target.parent / "read-page.js").is_file()
     except (OSError, ValueError, KeyError, TypeError):
         return True
+
+
+def running_update_required(version):
+    """True when the connected extension's reported version differs from the version shipped with this plugin."""
+    try:
+        bundled = json.loads((Path(__file__).resolve().parent / "extension" / "manifest.json").read_bytes())["version"]
+    except (OSError, ValueError, KeyError, TypeError):
+        return False  # Without a readable shipped version there is nothing to compare against.
+    return version != bundled
 
 
 def loading_instructions():

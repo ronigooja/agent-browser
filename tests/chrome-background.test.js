@@ -44,6 +44,7 @@ function production(initialTabs = [{ id: 1, url: "https://other.test/" }]) {
           postMessage(value) { reply = JSON.parse(JSON.stringify(value)); } };
       },
       onInstalled: noop, onStartup: noop,
+      getManifest: () => ({ version: "9.9.9" }),
     },
     management: { uninstallSelf: async options => {
       calls.uninstall.push({ options: { ...options }, reply });
@@ -443,7 +444,7 @@ test("find returns same origin and path candidates with generation-scoped refere
   const browser = production([{ id: 1 }, { id: 2, url: "https://example.com/?added=1" },
     { id: 3, incognito: true }, { id: 4, url: "https://example.com/child" },
     { id: 5, pendingUrl: "https://other.test/" }]);
-  assert.deepEqual(await browser.request("status"), { status: "ok" });
+  assert.deepEqual(await browser.request("status"), { status: "ok", version: "9.9.9" });
   const found = await browser.request("find", { url: "https://EXAMPLE.COM:443" });
   assert.deepEqual(found.tabs.map(tab => tab.url), [browser.url, browser.url + "?added=1"]);
   assert.notEqual(found.tabs[0].ref, found.tabs[1].ref);

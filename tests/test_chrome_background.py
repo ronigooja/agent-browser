@@ -32,6 +32,10 @@ class BackgroundTest(unittest.TestCase):
         directory = bridge.runtime_dir()
         directory.rmdir()
 
+    @staticmethod
+    def bundled():
+        return json.loads((SOURCE / "extension/manifest.json").read_bytes())["version"]
+
     def start_host(self):
         origin = bridge.extension_origin(SOURCE / "extension")
         process = self.enterContext(subprocess.Popen(
@@ -102,7 +106,7 @@ class BackgroundTest(unittest.TestCase):
         response, _ = self.production_round_trip(host, "read", {}, oversized)
         self.assertEqual(response, {"status": "response_too_large"})
         response, _ = self.production_round_trip(host, "status", None,
-            lambda req: [bridge.frame({"v": bridge.PROTOCOL, "id": req["id"], "status": "ok"})])
+            lambda req: [bridge.frame({"v": bridge.PROTOCOL, "id": req["id"], "status": "ok", "version": self.bundled()})])
         self.assertEqual(response, {"status": "ok"})
 
     def test_oversize_native_frame_replies_before_retiring_connection(self):
@@ -169,8 +173,21 @@ class BackgroundTest(unittest.TestCase):
         self.assertEqual(response, {"status": "uninstall_rejected"})
         self.assertEqual([(req["operation"], req["payload"]) for req in observed], [("uninstall", {})])
         response, _ = self.production_round_trip(host, "status", {},
-            lambda req: [bridge.frame({"v": bridge.PROTOCOL, "id": req["id"], "status": "ok"})])
+            lambda req: [bridge.frame({"v": bridge.PROTOCOL, "id": req["id"], "status": "ok", "version": self.bundled()})])
         self.assertEqual(response, {"status": "ok"})
+
+    def test_connected_extension_with_another_or_no_version_requires_update(self):
+        host = self.start_host()
+        self.wait_for_hosts(1)
+        for reported in ({}, {"version": "0.0.1"}, {"version": 5}, {"version": None}):
+            with self.subTest(reported=reported):
+                response, _ = self.production_round_trip(host, "status", {},
+                    lambda req: [bridge.frame({"v": bridge.PROTOCOL, "id": req["id"], "status": "ok", **reported})])
+                self.assertEqual(response, {"status": "disconnected", "update_required": True})
+        # Only status is gated; other operations never receive or expose a version.
+        response, _ = self.production_round_trip(host, "find", {"url": "https://example.com"},
+            lambda req: [bridge.frame({"v": bridge.PROTOCOL, "id": req["id"], "status": "ok", "tabs": []})])
+        self.assertEqual(response, {"status": "ok", "tabs": []})
 
     def test_capture_chunk_fits_native_frame(self):
         host = self.start_host()
@@ -224,7 +241,7 @@ class BackgroundTest(unittest.TestCase):
         client = Mock()
         with patch.object(bridge, "connected_client", side_effect=[nullcontext(None), nullcontext(None), nullcontext(client)]) as connect, \
                 patch.object(bridge, "notify_running_chrome", return_value=True) as notify, \
-                patch.object(bridge, "receive", return_value={"v": bridge.PROTOCOL, "id": "0" * 32, "status": "ok"}), \
+                patch.object(bridge, "receive", return_value={"v": bridge.PROTOCOL, "id": "0" * 32, "status": "ok", "version": self.bundled()}), \
                 patch.object(bridge.secrets, "token_hex", return_value="0" * 32):
             self.assertEqual(bridge.request("wake", {}, 5), {"status": "ok"})
         initial_deadline = connect.call_args_list[0].args[0]
@@ -250,7 +267,7 @@ class BackgroundTest(unittest.TestCase):
                 client = Mock()
                 connections = [nullcontext(client)] if connected_on_first_check else [nullcontext(None), nullcontext(client)]
                 with patch.object(bridge, "connected_client", side_effect=connections), \
-                        patch.object(bridge, "receive", return_value={"v": bridge.PROTOCOL, "id": "0" * 32, "status": "ok"}), \
+                        patch.object(bridge, "receive", return_value={"v": bridge.PROTOCOL, "id": "0" * 32, "status": "ok", "version": self.bundled()}), \
                         patch.object(bridge.secrets, "token_hex", return_value="0" * 32):
                     self.assertEqual(bridge.request("wake", {}, 5), {"status": "ok"})
             notify.assert_not_called()
@@ -371,7 +388,7 @@ class BackgroundTest(unittest.TestCase):
         host = self.start_host()
         self.wait_for_hosts(1)
         response, observed = self.production_round_trip(host, "status", {},
-            lambda req: [bridge.frame({"v": bridge.PROTOCOL, "id": req["id"], "status": "ok"})])
+            lambda req: [bridge.frame({"v": bridge.PROTOCOL, "id": req["id"], "status": "ok", "version": self.bundled()})])
         self.assertEqual(observed[0]["operation"], "status")
         with patch.object(sys, "stdout", io.StringIO()) as output, patch.object(bridge, "request", return_value=response):
             self.assertTrue(bridge.check_setup())
@@ -414,7 +431,7 @@ class BackgroundTest(unittest.TestCase):
             self.wait_for_hosts(1)
             try:
                 response, _ = self.production_round_trip(host, "status", None,
-                    lambda req: [bridge.frame({"v": bridge.PROTOCOL, "id": req["id"], "status": "ok"})])
+                    lambda req: [bridge.frame({"v": bridge.PROTOCOL, "id": req["id"], "status": "ok", "version": self.bundled()})])
                 self.assertEqual(response, {"status": "ok"})
             finally:
                 self.stop_host(host)

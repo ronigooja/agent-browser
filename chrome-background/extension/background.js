@@ -729,7 +729,7 @@ async function operation(state, { operation, payload, expires }) {
   if (operation !== "close" && !await chrome.permissions.contains({ origins: ["http://*/*", "https://*/*"] })) {
     return { status: "permission_required" };
   }
-  if (operation === "status") return { status: "ok" };
+  if (operation === "status") return { status: "ok", version: chrome.runtime.getManifest().version };
   if (operation === "list") return listTabs(state, expires);
   if (operation === "window_snapshot") return windowSnapshot(state, expires);
   if (operation === "page") return guardedPage(state, payload, expires);
