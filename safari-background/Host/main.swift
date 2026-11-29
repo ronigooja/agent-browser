@@ -262,7 +262,9 @@ func runFrontWindow(id: String, operation: String, payload: [String: Any], profi
     }
 
     guard let safari = RunningProcess(browser) else { return blocked(.safariNotRunning) }
-    guard let original = RunningProcess(workspace.frontmostApplication) else { return blocked(.foregroundUnverified) }
+    guard let original = RunningProcess(workspace.frontmostApplication) else {
+        return blocked(personal ? .originalForegroundUnavailable : .foregroundUnverified)
+    }
     guard let console = currentConsole() else { return blocked(.consoleUnverified) }
     let binding = FrontBinding(original: original, safari: safari, console: console)
     var traceStage = "pre_dispatch"
@@ -332,8 +334,9 @@ func runFrontWindow(id: String, operation: String, payload: [String: Any], profi
     func beforeDispatchBlock() -> IPC.FrontWindowBlock? {
         let observed = events.snapshot()
         if observed.consoleChanged { return .consoleUnverified }
-        if !observed.activations.isEmpty { return .foregroundUnverified }
-        return binding.foregroundBlock
+        if !observed.activations.isEmpty { return personal ? .originalForegroundChanged : .foregroundUnverified }
+        let reason = binding.foregroundBlock
+        return personal && reason == .foregroundUnverified ? .originalForegroundChanged : reason
     }
     func confirmedPersonalFocus() -> Bool {
         let observed = events.snapshot()

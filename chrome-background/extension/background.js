@@ -158,6 +158,10 @@ function changed(url) {
   return { status: "target_changed", ...(url ? { final_url: url.href } : {}) };
 }
 
+function readChanged(reason, url) {
+  return { ...changed(url), read_guard: reason };
+}
+
 function boundary(tab, expected) {
   if (!tab) return changed();
   const observed = observedURL(tab);
@@ -188,25 +192,27 @@ async function guardedRead(state, data, expires) {
   const before = await currentTab(state, entry);
   let redirected = false, initialDocument;
   if (data.follow_redirects) {
-    if (!entry?.initialLoad || entry.initialURL !== expected || !before) return changed();
+    if (!entry?.initialLoad || entry.initialURL !== expected || !before) return readChanged("initial_navigation_unavailable");
     const frame = await topDocument(entry.id);
     const evidence = entry.initialLoad.inspect(httpURL(before.url)?.href, frame?.documentId);
     if (evidence.pending) return {status: "page_loading"};
-    if (evidence.failed) return changed(observedURL(before));
+    if (evidence.failed) return readChanged("initial_navigation_unverified", observedURL(before));
     expected = evidence.url;
     redirected = evidence.redirected;
     initialDocument = evidence.documentId;
   }
   const mismatch = boundary(before, expected);
-  if (mismatch) return redirected && mismatch.status === "page_loading" ? {status: "page_loading"} : mismatch;
+  if (mismatch) return mismatch.status === "target_changed" ? {...mismatch, read_guard: before ? "tab_url_changed" : "tab_unavailable"} :
+    redirected ? {status: "page_loading"} : mismatch;
   const frame = await topDocument(entry.id);
-  if (frame && frame.url !== expected) return changed(httpURL(frame.url));
+  if (frame && frame.url !== expected) return readChanged("frame_url_changed", httpURL(frame.url));
   // Chrome 120+ supports both documentIds injection and webNavigation document IDs.
   // If a document ID is unavailable, never fall back to frame-only injection.
   if (!activeDocument(frame, expected)) return { status: "read_unavailable", final_url: expected };
   if (!state.active() || state.tab(data.ref) !== entry || entry.navigation !== navigation ||
-      (initialDocument && frame.documentId !== initialDocument)) return changed();
-  if (data.follow_redirects && entry.initialLoad.inspect(httpURL(before.url)?.href, frame.documentId).url !== expected) return changed();
+      (initialDocument && frame.documentId !== initialDocument)) return readChanged(
+    initialDocument && frame.documentId !== initialDocument ? "document_identity_changed" : "tab_state_changed");
+  if (data.follow_redirects && entry.initialLoad.inspect(httpURL(before.url)?.href, frame.documentId).url !== expected) return readChanged("initial_navigation_unverified");
   if (Date.now() >= expires) return { status: "timeout" };
 
   let results;
@@ -225,17 +231,20 @@ async function guardedRead(state, data, expires) {
 
   const after = await currentTab(state, entry);
   const postMismatch = boundary(after, expected);
-  if (postMismatch) return redirected && postMismatch.status === "page_loading" ? {status: "page_loading"} : postMismatch;
+  if (postMismatch) return postMismatch.status === "target_changed" ? {...postMismatch, read_guard: after ? "tab_url_changed" : "tab_unavailable"} :
+    redirected ? {status: "page_loading"} : postMismatch;
   const postFrame = await topDocument(entry.id);
   if (!state.active() || state.tab(data.ref) !== entry || entry.navigation !== navigation || !activeDocument(postFrame, expected) ||
-      postFrame.documentId !== frame.documentId) return changed(httpURL(postFrame?.url));
+      postFrame.documentId !== frame.documentId) return readChanged(
+    !postFrame ? "frame_unavailable" : postFrame.documentId !== frame.documentId ? "document_identity_changed" :
+      postFrame.url !== expected ? "frame_url_changed" : "tab_state_changed", httpURL(postFrame?.url));
   if (Date.now() >= expires) return { status: "timeout" };
   if (!results) return { status: "read_unavailable", final_url: expected };
   const probe = results[0]?.result;
-  if (results.length !== 1 || results[0].documentId !== frame.documentId || results[0].frameId !== 0) return changed();
-  if (probe?.status === "target_changed") return changed(httpURL(probe.document_url));
-  if (!readStatuses.has(probe?.status) || (probe.status === "ok" && probe.final_url !== expected)) return changed();
-  if (data.follow_redirects && entry.initialLoad.inspect(httpURL(after.url)?.href, postFrame.documentId).url !== expected) return changed();
+  if (results.length !== 1 || results[0].documentId !== frame.documentId || results[0].frameId !== 0) return readChanged("injection_document_unverified");
+  if (probe?.status === "target_changed") return readChanged("injected_url_changed", httpURL(probe.document_url));
+  if (!readStatuses.has(probe?.status) || (probe.status === "ok" && probe.final_url !== expected)) return readChanged("injection_result_unverified");
+  if (data.follow_redirects && entry.initialLoad.inspect(httpURL(after.url)?.href, postFrame.documentId).url !== expected) return readChanged("initial_navigation_unverified");
   return { ...probe, final_url: expected, ...(redirected ? {redirected: true} : {}) };
 }
 

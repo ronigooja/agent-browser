@@ -31,7 +31,10 @@ FRONT_WINDOW_BLOCK_REASONS = frozenset((
     "safari_not_running", "foreground_unverified", "console_unverified", "extension_not_fresh", "mailbox_unavailable",
     "lease_expired", "permissions_unverified", "window_snapshot_unavailable", "extension_windows_present",
 ))
-PERSONAL_WINDOW_BLOCK_REASONS = FRONT_WINDOW_BLOCK_REASONS | {"personal_profile_required"}
+PERSONAL_WINDOW_BLOCK_REASONS = FRONT_WINDOW_BLOCK_REASONS | {
+    "personal_profile_required", "original_foreground_unavailable", "original_foreground_changed",
+    "safari_tab_activation_changed", "dispatch_authorization_unavailable",
+}
 DEFAULT_BINARY = Path.home() / "Applications/AgentBrowserSafari.app/Contents/MacOS/AgentBrowserSafari"
 
 

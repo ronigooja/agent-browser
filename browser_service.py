@@ -35,7 +35,11 @@ BLOCKERS = {
 SAFARI_RESTORE_BLOCKERS = frozenset(("extension_required", "extension_pending", "extension_disconnected",
                                    "extension_ambiguous", "permission_required", "profile_required",
                                    "binding_unavailable", "private_access_enabled_or_unverified", "busy",
-                                   "backend_unavailable"))
+                                    "backend_unavailable"))
+CHROME_READ_GUARDS = frozenset(("initial_navigation_unavailable", "initial_navigation_unverified",
+                                "tab_url_changed", "tab_unavailable", "frame_url_changed", "frame_unavailable",
+                                "document_identity_changed", "tab_state_changed", "injection_document_unverified",
+                                "injected_url_changed", "injection_result_unverified"))
 PAGE_MESSAGES = {
     "login_required": "Complete sign-in in the browser yourself. Then open the intended page and use session_tab.",
     "verification_required": "Complete human verification in the browser yourself, then retry the same read.",
@@ -68,13 +72,28 @@ def blocker(browser, reply):
     return result(status, browser, BLOCKERS[status], **fields)
 
 
-def mismatch(browser, reason, observed=None):
-    fields = {"mismatch_reason": reason}
+def mismatch(browser, reason, observed=None, **diagnostics):
+    fields = {"mismatch_reason": reason, **diagnostics}
     if safe_url := sanitized_url(observed):
         fields["observed_url"] = safe_url
     if reason in QUERY_RETRY:
         fields["retry_url_policy"] = "allow_added_query"
     return result("target_changed", browser, "The target tab or document URL did not match. No page content was returned.", **fields)
+
+
+def read_mismatch(browser, page, reason, observed, expected):
+    if browser != "chrome":
+        return mismatch(browser, reason, observed)
+    guard = page.get("read_guard")
+    diagnostics = {"read_guard": guard} if isinstance(guard, str) and guard in CHROME_READ_GUARDS else {}
+    try:
+        actual, wanted = url_key(observed), url_key(expected)
+        diagnostics["url_differences"] = [name for name, left, right in (
+            ("origin", actual[:3], wanted[:3]), ("path", actual[3], wanted[3]),
+            ("query", actual[4], wanted[4]), ("fragment", actual[5], wanted[5])) if left != right]
+    except ValueError:
+        pass
+    return mismatch(browser, reason, observed, **diagnostics)
 
 
 def select_window(browser, snapshot):
@@ -414,12 +433,12 @@ class BrowserService:
             if not verified_redirect and observed is not None and observed != payload["expected_url"]:
                 reason = url_mismatch(observed, expected, policy)
                 if reason and not (status == "target_changed" and created and observed in ("", "about:blank")):
-                    return mismatch(browser, reason, observed)
+                    return read_mismatch(browser, page, reason, observed, payload["expected_url"])
                 if status != "target_changed":
-                    return mismatch(browser, "document_url_changed", observed)
+                    return read_mismatch(browser, page, "document_url_changed", observed, payload["expected_url"])
             if status == "target_changed":
                 if redirect_tracking or confirmed or self.clock() >= content_deadline:
-                    return mismatch(browser, "document_url_changed", observed)
+                    return read_mismatch(browser, page, "document_url_changed", observed, payload["expected_url"])
                 # Renew the exact document guard only on the same transport ref. A newly
                 # created tab can temporarily have a blank document while loading.
                 tabs, failure = self.find(browser, url)
@@ -431,12 +450,12 @@ class BrowserService:
                 if reason := url_mismatch(current.url, expected, policy):
                     return mismatch(browser, reason, current.url)
                 if current.url == payload["expected_url"] and not (created and observed in ("", "about:blank")):
-                    return mismatch(browser, "document_url_changed", observed)
+                    return read_mismatch(browser, page, "document_url_changed", observed, payload["expected_url"])
                 payload["expected_url"] = current.url
                 deadline, interval = content_deadline, 0.25
             elif status == "ok":
                 if not verified_redirect and url_mismatch(page.get("final_url"), url_key(payload["expected_url"]), "exact"):
-                    return mismatch(browser, "document_url_changed", observed)
+                    return read_mismatch(browser, page, "document_url_changed", observed, payload["expected_url"])
                 fields = page_output(page, args.get("include_links", False))
                 if fields is None:
                     status = "no_content"
@@ -460,10 +479,10 @@ class BrowserService:
             remaining = deadline - self.clock()
             if remaining <= 0:
                 if status == "target_changed":
-                    return mismatch(browser, "document_url_changed", observed)
+                    return read_mismatch(browser, page, "document_url_changed", observed, payload["expected_url"])
                 return result(status, browser, PAGE_MESSAGES[status])
             self.sleep(min(interval, remaining))
             if self.clock() >= deadline:
                 if status == "target_changed":
-                    return mismatch(browser, "document_url_changed", observed)
+                    return read_mismatch(browser, page, "document_url_changed", observed, payload["expected_url"])
                 return result(status, browser, PAGE_MESSAGES[status])

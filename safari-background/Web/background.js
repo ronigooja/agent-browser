@@ -709,7 +709,8 @@ async function frontOpenRestore(expires, authorize, trace, personalURL, handback
   const targetURL = personal ? personalURL : browser.runtime.getURL("focus-window.html");
   const unavailable = {status: "safari_window_unconfirmed"};
   const blocked = reason => ({status: "safari_window_blocked", reason});
-  if (!authorize) return blocked("foreground_unverified");
+  const noAuthorization = personal ? "dispatch_authorization_unavailable" : "foreground_unverified";
+  if (!authorize) return blocked(noAuthorization);
   if (personal !== (enabledProfile === defaultProfile) || (personal && (!defaultCapability || !bindingRevision))) {
     return blocked("permissions_unverified");
   }
@@ -735,13 +736,13 @@ async function frontOpenRestore(expires, authorize, trace, personalURL, handback
     return windows.length ? "extension_windows_present" : null;
   };
   const stabilityBlock = () => selectionBlock() ?? (windowCreationEpoch !== creation ? "extension_windows_present" :
-    lastActivation !== activation ? "foreground_unverified" : null);
+    lastActivation !== activation ? (personal ? "safari_tab_activation_changed" : "foreground_unverified") : null);
   reason = (await snapshotBlock()) ?? stabilityBlock();
   if (reason) return blocked(reason);
   let authorization;
   try { authorization = await authorize(); }
-  catch (_) { return blocked("foreground_unverified"); }
-  if (authorization?.status !== "front_window_authorized" || !Number.isSafeInteger(authorization.expires)) return blocked("foreground_unverified");
+  catch (_) { return blocked(noAuthorization); }
+  if (authorization?.status !== "front_window_authorized" || !Number.isSafeInteger(authorization.expires)) return blocked(noAuthorization);
   reason = (await snapshotBlock()) ?? stabilityBlock();
   if (reason) return blocked(reason);
   if (expired(authorization.expires)) return blocked("lease_expired");

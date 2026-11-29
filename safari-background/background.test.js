@@ -160,10 +160,10 @@ async function harness({windows = [], grant = true, privateAccess = false, ignor
   await vm.runInContext("ready", context);
   const execute = vm.runInContext("execute", context);
   return {call: (operation, payload) => execute({operation, payload, expires: now + 10000}),
-     restorePersonal: (target, handback = async () => ({status: "personal_handback_verified"})) => {
+     restorePersonal: (target, handback = async () => ({status: "personal_handback_verified"}), authorize) => {
        vm.runInContext(`bindingRevision = ${JSON.stringify(binding)}`, context);
        return execute({operation: "personal_open_target_restore", payload: {url: target}, expires: now + 10000}, undefined,
-         async () => ({status: "front_window_authorized", expires: now + 250}), handback);
+          authorize ?? (async () => ({status: "front_window_authorized", expires: now + 250})), handback);
      },
      replaceDocument: () => { frameId = randomUUID(); onCommitted.fire({tabId: window().tabs[0].id, frameId: 0, documentId: frameId}); },
      replaceTab: () => { onReplaced.fire(window().tabs[0].id, window().tabs[0].id); },
@@ -662,6 +662,13 @@ test("Personal requires the connected profile, the target payload and an unfilte
   assert.equal((await personal.call("personal_bootstrap_open", {url: target})).status, "invalid_request");
   assert.equal((await personal.restorePersonal(target)).reason, "extension_windows_present");
   assert.equal(named.windowCreates.length + personal.windowCreates.length, 0);
+});
+
+test("Personal reports an unavailable dispatch grant without opening a window", async () => {
+  const b = await harness({personal: true});
+  const result = await b.restorePersonal("https://requested.test/", undefined, async () => ({status: "result_rejected"}));
+  assert.equal(result.reason, "dispatch_authorization_unavailable");
+  assert.equal(b.windowCreates.length, 0);
 });
 
 test("Personal sends its candidate only after a handback on the same credentialed mailbox claim", async () => {

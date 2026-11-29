@@ -213,6 +213,21 @@ class ServerTest(unittest.TestCase):
                 self.assertEqual(self.read()["status"], "window_snapshot_unavailable")
                 self.assertEqual(self.chrome.calls[-1][0], "window_snapshot")
 
+    def test_chrome_read_mismatch_diagnostics_do_not_expose_query_or_fragment(self):
+        self.chrome.pages = [{"status": "target_changed", "final_url": "https://example.com/page?q=secret#private",
+                              "read_guard": "frame_url_changed"}]
+        output = self.read()
+        self.assertEqual((output["status"], output["read_guard"], output["url_differences"]),
+                         ("target_changed", "frame_url_changed", ["query", "fragment"]))
+        self.assertEqual(output["observed_url"], "https://example.com/page?REDACTED#REDACTED")
+        self.assertNotIn("secret", str(output))
+        self.assertNotIn("private", str(output))
+        self.chrome.pages = [{"status": "target_changed", "final_url": URL, "read_guard": "document_identity_changed"}]
+        output = self.read()
+        self.assertEqual((output["read_guard"], output["url_differences"]), ("document_identity_changed", []))
+        self.chrome.pages = [{"status": "target_changed", "final_url": URL, "read_guard": "untrusted secret"}]
+        self.assertNotIn("read_guard", self.read())
+
     def test_safari_public_read_restores_once_and_opens_only_in_verified_personal_window(self):
         for focus in ("restored", "already_safari", "unchanged"):
             with self.subTest(focus=focus):

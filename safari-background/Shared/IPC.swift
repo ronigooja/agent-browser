@@ -60,6 +60,10 @@ enum IPC {
     enum FrontWindowBlock: String {
         case safariNotRunning = "safari_not_running"
         case foregroundUnverified = "foreground_unverified"
+        case originalForegroundUnavailable = "original_foreground_unavailable"
+        case originalForegroundChanged = "original_foreground_changed"
+        case safariTabActivationChanged = "safari_tab_activation_changed"
+        case dispatchAuthorizationUnavailable = "dispatch_authorization_unavailable"
         case consoleUnverified = "console_unverified"
         case extensionNotFresh = "extension_not_fresh"
         case personalProfileRequired = "personal_profile_required"
@@ -75,7 +79,7 @@ enum IPC {
 
         var allowedFromExtension: Bool {
             switch self {
-            case .foregroundUnverified, .leaseExpired, .permissionsUnverified,
+            case .foregroundUnverified, .safariTabActivationChanged, .dispatchAuthorizationUnavailable, .leaseExpired, .permissionsUnverified,
                  .windowSnapshotUnavailable, .extensionWindowsPresent: return true
             default: return false
             }

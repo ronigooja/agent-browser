@@ -188,6 +188,10 @@ class BridgeTest(unittest.TestCase):
                  ({**refusal, "tab": {}}, unknown),
                  ({"status": "invalid_request"}, {"status": "disconnected", "update_required": True}),
                  ({"status": "safari_window_candidate", "focus": "restored", "verification_required": True}, unknown)]
+        for reason in ("original_foreground_unavailable", "original_foreground_changed", "safari_tab_activation_changed",
+                       "dispatch_authorization_unavailable"):
+            blocked = {"status": "safari_window_blocked", "reason": reason}
+            cases.append((blocked, blocked))
         for reply, expected in cases:
             def host(argv, **kwargs):
                 frame = json.loads(kwargs["input"])

@@ -612,9 +612,9 @@ test("read pins the shared isolated function to the observed main document", asy
   assert.deepEqual(browser.calls.execute, [{ target: { tabId: 1, documentIds: ["document-one"] }, world: "ISOLATED",
     args: [{ expectedURL: browser.url, selector: "main", waitForSelector: "#ready", includeLinks: true }] }]);
   browser.duringInjection(() => browser.frame({ documentId: "document-two" }));
-  assert.deepEqual(await browser.request("read", args), { status: "target_changed", final_url: browser.url });
+  assert.deepEqual(await browser.request("read", args), { status: "target_changed", final_url: browser.url, read_guard: "document_identity_changed" });
   browser.duringInjection(() => browser.events.history({ tabId: 1, frameId: 0 }));
-  assert.deepEqual(await browser.request("read", args), { status: "target_changed", final_url: browser.url });
+  assert.deepEqual(await browser.request("read", args), { status: "target_changed", final_url: browser.url, read_guard: "tab_state_changed" });
   browser.frame({ documentId: undefined });
   assert.equal((await browser.request("read", args)).status, "read_unavailable");
   assert.equal(browser.calls.execute.length, 3);
@@ -628,9 +628,9 @@ test("read does not inject into a private, changed, or pending target or accept 
   browser.tabs.get(1).pendingUrl = browser.url;
   assert.equal((await browser.request("read", args)).status, "page_loading");
   browser.tabs.get(1).pendingUrl = "https://other.test/";
-  assert.deepEqual(await browser.request("read", args), { status: "target_changed", final_url: "https://other.test/" });
+  assert.deepEqual(await browser.request("read", args), { status: "target_changed", final_url: "https://other.test/", read_guard: "tab_url_changed" });
   browser.tabs.get(1).incognito = true;
-  assert.deepEqual(await browser.request("read", args), { status: "target_changed" });
+  assert.deepEqual(await browser.request("read", args), { status: "target_changed", read_guard: "tab_unavailable" });
   assert.deepEqual(browser.calls.execute, []);
 });
 
