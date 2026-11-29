@@ -83,9 +83,10 @@ def mismatch(browser, reason, observed=None, **diagnostics):
     return result("target_changed", browser, "The target tab or document URL did not match. No page content was returned.", **fields)
 
 
-def read_mismatch(browser, page, reason, observed, expected):
+def read_mismatch(browser, page, reason, observed, expected, *, redirect_tracking=False):
     if browser != "chrome":
-        return mismatch(browser, reason, observed)
+        diagnostics = {"redirect_evidence": "unverified"} if redirect_tracking else {}
+        return mismatch(browser, reason, observed, **diagnostics)
     guard = page.get("read_guard")
     diagnostics = {"read_guard": guard} if isinstance(guard, str) and guard in CHROME_READ_GUARDS else {}
     events = page.get("navigation_events")
@@ -421,7 +422,8 @@ class BrowserService:
                     fields["cleanup_note"] = "The created tab cannot be safely closed automatically; leave it open."
                 reason = url_mismatch(tab.url, expected, policy)
                 if reason and not redirect_tracking:
-                    return mismatch(browser, reason, tab.url)
+                    diagnostics = {"redirect_evidence": "tracking_unavailable"} if browser == "safari" else {}
+                    return mismatch(browser, reason, tab.url, **diagnostics)
         return self.read_tab(args, browser, url, expected, policy, tab, created, candidate is not None, redirect_tracking)
 
     def read_tab(self, args, browser, url, expected, policy, tab, created, confirmed, redirect_tracking=False):
@@ -441,12 +443,14 @@ class BrowserService:
             if not verified_redirect and observed is not None and observed != payload["expected_url"]:
                 reason = url_mismatch(observed, expected, policy)
                 if reason and not (status == "target_changed" and created and observed in ("", "about:blank")):
-                    return read_mismatch(browser, page, reason, observed, payload["expected_url"])
+                    return read_mismatch(browser, page, reason, observed, payload["expected_url"],
+                                         redirect_tracking=redirect_tracking)
                 if status != "target_changed":
                     return read_mismatch(browser, page, "document_url_changed", observed, payload["expected_url"])
             if status == "target_changed":
                 if redirect_tracking or confirmed or self.clock() >= content_deadline:
-                    return read_mismatch(browser, page, "document_url_changed", observed, payload["expected_url"])
+                    return read_mismatch(browser, page, "document_url_changed", observed, payload["expected_url"],
+                                         redirect_tracking=redirect_tracking)
                 # Renew the exact document guard only on the same transport ref. A newly
                 # created tab can temporarily have a blank document while loading.
                 tabs, failure = self.find(browser, url)

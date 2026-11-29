@@ -747,6 +747,22 @@ class ServerTest(unittest.TestCase):
                     self.assertEqual((result["status"], result["final_url"]), ("ok", final))
                     self.assertNotIn("redirected", result)
 
+    def test_safari_diagnoses_cross_origin_change_without_relaxing_redirect_checks(self):
+        final = "https://destination.test/new?q=private#private"
+        for tracking in (False, True):
+            with self.subTest(tracking=tracking):
+                self.safari.created(url=final)
+                if tracking:
+                    self.safari.opened["redirect_tracking"] = True
+                self.safari.pages = [{"status": "target_changed", "final_url": final}]
+                output = self.read("safari")
+                self.assertEqual(output["status"], "target_changed")
+                self.assertEqual(output["mismatch_reason"], "origin_changed")
+                self.assertEqual(output["redirect_evidence"], "unverified" if tracking else "tracking_unavailable")
+                self.assertEqual(output["observed_url"], "https://destination.test/new?REDACTED#REDACTED")
+                self.assertNotIn("text", output)
+                self.assertEqual(bool(self.safari.pages), not tracking)
+
     def test_chrome_setup_adapter_stages_without_launching_and_does_not_pollute_stdout(self):
         class Bridge:
             def install(self, profile, *, open_settings):
