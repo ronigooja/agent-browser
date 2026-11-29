@@ -221,7 +221,10 @@ async function currentTab(entry) {
 const observed = tab => httpURL(tab?.pendingUrl ?? tab?.url);
 const changed = url => ({status: "target_changed", ...(url ? {final_url: url.href} : {})});
 function boundary(tab, expected, committedOnly = false) {
-  if (committedOnly && tab?.pendingUrl !== undefined) return {status: "page_loading"};
+  if (committedOnly && tab && (tab.pendingUrl !== undefined ||
+      (!tab.discarded && (tab.url === undefined || tab.url === "" || tab.url === "about:blank")))) {
+    return {status: "page_loading"};
+  }
   const url = observed(tab);
   if (url?.href !== expected) return changed(url);
   if (tab.pendingUrl !== undefined || tab.discarded === true || tab.status === "loading" || httpURL(tab.url)?.href !== expected) {

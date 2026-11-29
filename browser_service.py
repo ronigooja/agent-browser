@@ -454,7 +454,7 @@ class BrowserService:
                 if status != "target_changed":
                     return read_mismatch(browser, page, "document_url_changed", observed, payload["expected_url"])
             if status == "target_changed":
-                if redirect_tracking or confirmed or self.clock() >= content_deadline:
+                if safari_created or redirect_tracking or confirmed or self.clock() >= content_deadline:
                     return read_mismatch(browser, page, "document_url_changed", observed, payload["expected_url"])
                 # Renew the exact document guard only on the same transport ref. A newly
                 # created tab can temporarily have a blank document while loading.
@@ -464,9 +464,7 @@ class BrowserService:
                 current = next((item for item in tabs if item.ref == tab.ref), None)
                 if current is None:
                     return mismatch(browser, "tab_not_found")
-                if reason := url_mismatch(current.url, expected, "exact" if safari_created else policy):
-                    if safari_created:
-                        return safari_observed_address(reason, current.url)
+                if reason := url_mismatch(current.url, expected, policy):
                     return mismatch(browser, reason, current.url)
                 if current.url == payload["expected_url"] and not (created and observed in ("", "about:blank")):
                     return read_mismatch(browser, page, "document_url_changed", observed, payload["expected_url"])

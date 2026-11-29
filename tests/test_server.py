@@ -763,6 +763,23 @@ class ServerTest(unittest.TestCase):
                     reads = [payload for op, payload, _ in self.safari.calls if op == "read"]
                     self.assertEqual(reads, [] if changed_on_open else [{"ref": tab()["ref"], "expected_url": URL}])
 
+    def test_safari_waits_on_created_ref_but_does_not_look_up_a_changed_tab(self):
+        destination = "https://other.test/final"
+        for final in (None, destination):
+            with self.subTest(final=final):
+                self.safari.calls.clear()
+                self.safari.created()
+                changed = {"status": "target_changed", **({"final_url": final} if final else {})}
+                self.safari.pages = [{"status": "page_loading"}, changed]
+                output = self.read("safari")
+                self.assertEqual(output["status"], "target_changed")
+                self.assertEqual(output.get("observed_url"), final)
+                self.assertNotIn("text", output)
+                self.assertEqual([op for op, _, _ in self.safari.calls],
+                                 ["status", "find", "window_snapshot", "open", "read", "read"])
+                payload = {"ref": tab()["ref"], "expected_url": URL}
+                self.assertEqual([data for op, data, _ in self.safari.calls if op == "read"], [payload, payload])
+
     def test_chrome_setup_adapter_stages_without_launching_and_does_not_pollute_stdout(self):
         class Bridge:
             def install(self, profile, *, open_settings):

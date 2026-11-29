@@ -167,6 +167,9 @@ async function harness({windows = [], grant = true, privateAccess = false, ignor
      },
      replaceDocument: () => { frameId = randomUUID(); onCommitted.fire({tabId: window().tabs[0].id, frameId: 0, documentId: frameId}); },
      replaceTab: () => { onReplaced.fire(window().tabs[0].id, window().tabs[0].id); },
+     setTabAddress: (id, address, pendingUrl) => {
+       windows = windows.map(w => ({...w, tabs: w.tabs.map(tab => tab.id === id ? {...tab, url: address, pendingUrl} : tab)}));
+     },
     renumberWindows: () => { windows = windows.map(w => ({...w, id: w.id + 50,
       tabs: w.tabs.map(t => ({...t, id: t.id + 50, windowId: w.id + 50}))})); },
     poll: () => vm.runInContext("poll(enabledProfile)", context),
@@ -728,6 +731,29 @@ test("reports a changed address without reading it in the tab Safari just create
   assert.equal(observed.status, "target_changed");
   assert.equal(observed.final_url, final);
   assert.equal(observed.text, undefined);
+});
+
+test("a verified blank tab can settle without reading an unexpected destination", async () => {
+  const source = "http://source.test/old", final = "https://destination.test/new";
+  const browser = await harness({windows: windowWithTab()});
+  const snapshot = await browser.call("window_snapshot", {});
+  const opened = await browser.call("open", {url: source, window_ref: snapshot.windows[0].ref});
+  const read = () => browser.call("read", {ref: opened.tab.ref, expected_url: source});
+  for (const [address, pending] of [[undefined], [""], ["about:blank"], ["about:blank", final]]) {
+    browser.setTabAddress(2, address, pending);
+    const reply = await read();
+    assert.equal(reply.status, "page_loading");
+    assert.equal(reply.final_url, undefined);
+  }
+  browser.setTabAddress(2, final);
+  const changed = await read();
+  assert.equal(changed.status, "target_changed");
+  assert.equal(changed.final_url, final);
+  browser.closeWindows();
+  const vanished = await read();
+  assert.equal(vanished.status, "target_changed");
+  assert.equal(vanished.final_url, undefined);
+  assert.equal(browser.counters().scripts, 0);
 });
 
 test("does not create a window and only closes a newly owned inactive tab once", async () => {
