@@ -6,18 +6,38 @@ const {createRedirectObserver} = require("../extension/shared/read-page.js");
 
 const source = "http://example.test/old", intermediate = "https://example.test/step", final = "https://other.test/new";
 
-function observer(trace = false) {
-  const emit = {};
-  const event = name => ({addListener: listener => { emit[name] = details => listener({frameId: 0, tabId: 7,
-    url: source, requestId: "a", ...details}); }});
+function observer(trace = false, controlURLs = []) {
+  const emit = {}, filters = {};
+  const event = name => ({addListener(listener, filter) {
+    const key = filter && !filter.types ? `control_${name}` : name;
+    filters[key] = filter;
+    emit[key] = details => listener({frameId: 0, tabId: 7, url: source, requestId: "a", type: "main_frame", ...details});
+  }});
   const api = {webRequest: {onBeforeRequest: event("start"), onBeforeRedirect: event("redirect"),
     onCompleted: event("done"), onErrorOccurred: event("error")}, webNavigation: {onCommitted: event("commit")}};
   const attempt = createRedirectObserver(api, value => {
     try { const url = new URL(value); return /^https?:$/.test(url.protocol) && !url.username && !url.password ? url : null; }
     catch (_) { return null; }
-  }, () => trace)(source);
-  return {emit, attempt};
+  }, () => trace, controlURLs)(source);
+  return {emit, attempt, filters};
 }
+
+test("type-filter control only traces the fixture main frame and cannot prove a redirect", t => {
+  const {emit, attempt, filters} = observer(true, [source]);
+  t.after(() => attempt.stop());
+  assert.deepEqual(filters.start.types, ["main_frame"]);
+  assert.deepEqual(filters.control_start, {urls: [source]});
+  emit.control_start({});
+  attempt.attach(7);
+  emit.control_redirect({type: "image", statusCode: 302, redirectUrl: final});
+  emit.control_redirect({url: intermediate, statusCode: 302, redirectUrl: final});
+  emit.control_redirect({statusCode: 302, redirectUrl: final});
+  emit.control_done({});
+  emit.commit({url: final, documentId: "initial"});
+  assert.deepEqual(attempt.traceSnapshot(), ["control:registered", "control_start:unbound", "control_redirect:matched",
+    "control_done:matched", "commit:matched"]);
+  assert.deepEqual(attempt.inspect(final, "initial"), {failed: true, reason: "redirect_not_observed"});
+});
 
 test("diagnostics see filtered and late events without changing the first rejection", t => {
   const {emit, attempt} = observer(true);

@@ -4,7 +4,8 @@ const app = "com.ronigooja.agentbrowser.safaribackground";
 const instance = crypto.randomUUID();
 // Event-order diagnostics are limited to local test pages.
 const observeRedirect = createRedirectObserver(browser, httpURL, url =>
-  ["127.0.0.1", "localhost", "[::1]"].includes(httpURL(url)?.hostname));
+  ["127.0.0.1", "localhost", "[::1]"].includes(httpURL(url)?.hostname),
+  ["http://127.0.0.1/t4-delayed-start", "http://127.0.0.1/t4-fresh-start", "http://127.0.0.1/form"]);
 const origins = ["http://*/*", "https://*/*"];
 const uuid = /^[\da-f]{8}(?:-[\da-f]{4}){3}-[\da-f]{12}$/i;
 const defaultProfile = "00000000-0000-0000-0000-000000000001";

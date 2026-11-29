@@ -49,8 +49,11 @@ SAFARI_REDIRECT_REASONS = frozenset((
     "redirect_destination_mismatch", "redirect_not_observed", "tab_url_mismatch", "committed_document_mismatch",
     "tracking_expired", "tracking_anchor_unavailable", "tracked_tab_unavailable", "pinned_destination_mismatch",
 ))
-SAFARI_REDIRECT_EVENTS = frozenset(f"{kind}:{match}" for kind in ("start", "redirect", "done", "error", "commit")
-                                  for match in ("invalid_tab", "unbound", "other_tab", "other_frame", "matched"))
+SAFARI_REDIRECT_EVENTS = frozenset(
+    f"{kind}:{match}" for kind in ("start", "redirect", "done", "error", "commit",
+                                  "control_start", "control_redirect", "control_done", "control_error")
+    for match in ("invalid_tab", "unbound", "other_tab", "other_frame", "matched")
+) | {"control:registered", "control:registration_failed"}
 PAGE_MESSAGES = {
     "login_required": "Complete sign-in in the browser yourself. Then open the intended page and use session_tab.",
     "verification_required": "Complete human verification in the browser yourself, then retry the same read.",
