@@ -68,11 +68,15 @@ final class SafariWebExtensionHandler: NSObject, NSExtensionRequestHandling {
         let (selectionLock, _, selection) = try IPC.lockedSelection()
         defer { close(selectionLock) }
         guard selection.allows(sender.profile, defaultCapability: capability), let revision = selection.revision else { throw IPCError("wrong_profile") }
-        if sender.profile == IPC.defaultProfile {
-            guard phase == "pull" || phase == "result" else { throw IPCError("invalid_request") }
-        }
+        if sender.profile == IPC.defaultProfile && phase == "arm_qualification" { throw IPCError("invalid_request") }
         let root = try IPC.root(sender.profile)
-        if phase == "check_front_window" { return try checkFrontWindow(message, root: root, sender: sender) }
+        if phase == "check_front_window" {
+            // The Personal route's two additional fields have already been authenticated by Selection.allows.
+            var keys: Set<String> = ["v", "phase", "instance", "selectedProfile", "id"]
+            if sender.profile == IPC.defaultProfile { keys.formUnion(["defaultContext", "defaultCapability"]) }
+            guard Set(message.keys) == keys, let id = IPC.id(message["id"]) else { throw IPCError("invalid_request") }
+            return try checkFrontWindow(id, root: root, sender: sender)
+        }
         return try IPC.access(root) { state, update in
             let now = IPC.now
             if phase == "arm_qualification" {
@@ -98,7 +102,7 @@ final class SafariWebExtensionHandler: NSObject, NSExtensionRequestHandling {
                     return ["status": "empty", "revision": revision.uuidString]
                 }
                 let request = try IPC.object(lease.request)
-                if sender.profile == IPC.defaultProfile, ["qualify_window", "front_open_restore"].contains(request["operation"] as? String ?? "") {
+                if sender.profile == IPC.defaultProfile, request["operation"] as? String == "qualify_window" {
                     throw IPCError("invalid_request")
                 }
                 state.lease = lease // Commit before releasing the grant.
@@ -113,10 +117,16 @@ final class SafariWebExtensionHandler: NSObject, NSExtensionRequestHandling {
             if lease.qualificationArmID != nil {
                 lease.result = try IPC.json(IPC.qualificationAnswer(answer, id: id))
             } else if lease.frontGate != nil {
+                guard lease.acceptsFrontWindow(sender, id: id, now: now) else { throw IPCError("result_rejected") }
+                let personal = sender.profile == IPC.defaultProfile
+                if personal && state.presence?.sender != sender { throw IPCError("result_rejected") }
                 let traced = (try IPC.object(lease.request))["trace_front_window"] as? Bool == true
-                var clean = IPC.frontWindowAnswer(traced ? IPC.withoutFrontWindowTrace(answer) : answer, id: id)
+                var clean = IPC.frontWindowAnswer(traced ? IPC.withoutFrontWindowTrace(answer) : answer, id: id,
+                                                  personalInstance: personal ? sender.instance : nil)
                 let attempted = clean["status"] as? String != "safari_window_blocked"
-                guard !attempted || lease.frontGate == .authorized else { throw IPCError("result_rejected") }
+                guard !attempted || (lease.frontGate == .authorized && (!personal || lease.personalGrantReleased == true)) else {
+                    throw IPCError("result_rejected")
+                }
                 if traced && attempted {
                     clean.merge(IPC.frontWindowTrace(answer)) { original, _ in original }
                 }
@@ -130,13 +140,11 @@ final class SafariWebExtensionHandler: NSObject, NSExtensionRequestHandling {
         }
     }
 
-    private func checkFrontWindow(_ message: [String: Any], root: URL, sender: IPC.Binding) throws -> [String: Any] {
-        guard Set(message.keys) == ["v", "phase", "instance", "selectedProfile", "id"],
-              let id = IPC.id(message["id"]) else { throw IPCError("invalid_request") }
+    private func checkFrontWindow(_ id: String, root: URL, sender: IPC.Binding) throws -> [String: Any] {
         try IPC.access(root) { state, update in
             guard var lease = state.lease, lease.frontGate == .ready, state.presence?.sender == sender,
-                  state.presence?.frontWindowVersion == 3,
-                  lease.accepts(sender, id: id, now: IPC.now) else { throw IPCError("result_rejected") }
+                  state.presence?.frontWindowVersion == IPC.frontWindowVersion,
+                  lease.acceptsFrontWindow(sender, id: id, now: IPC.now) else { throw IPCError("result_rejected") }
             lease.frontGate = .checking
             state.lease = lease
             update = true
@@ -145,11 +153,17 @@ final class SafariWebExtensionHandler: NSObject, NSExtensionRequestHandling {
         let deadline = ProcessInfo.processInfo.systemUptime + 0.35
         repeat {
             do {
-                let dispatchExpiry = try IPC.access(root) { state, _ -> Int64? in
-                    guard let lease = state.lease, state.presence?.sender == sender,
-                          lease.accepts(sender, id: id, now: IPC.now) else { throw IPCError("result_rejected") }
+                let dispatchExpiry = try IPC.access(root) { state, update -> Int64? in
+                    guard var lease = state.lease, state.presence?.sender == sender,
+                          lease.acceptsFrontWindow(sender, id: id, now: IPC.now) else { throw IPCError("result_rejected") }
                     guard lease.frontGate == .authorized else { return nil }
                     guard let expiry = lease.frontDispatchExpiry, expiry > IPC.now else { throw IPCError("result_rejected") }
+                    if sender.profile == IPC.defaultProfile {
+                        // Commit before handing the authorization to the credentialed extension.
+                        lease.personalGrantReleased = true
+                        state.lease = lease
+                        update = true
+                    }
                     return expiry
                 }
                 if let dispatchExpiry { return ["status": "front_window_authorized", "expires": dispatchExpiry] }

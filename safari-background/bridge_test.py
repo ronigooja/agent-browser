@@ -116,6 +116,7 @@ class BridgeTest(unittest.TestCase):
                                                 ("front_open", {}, "action_unconfirmed"),
                                                 ("run_background_js", {"source": "return 1;"}, "action_unconfirmed"),
                                                 ("front_open_restore", {}, "safari_window_unconfirmed"),
+                                                ("personal_open_restore", {}, "safari_window_unconfirmed"),
                                                 ("open", {}, "open_unconfirmed"),
                                                 ("close", {}, "cleanup_unconfirmed"),
                                                 ("qualify_window", {}, "unconfirmed"),
@@ -164,6 +165,38 @@ class BridgeTest(unittest.TestCase):
             self.assertEqual(bridge.request("front_open_restore", {}, 5, trace_front_window=True),
                              {"status": "safari_window_unconfirmed"})
             run.assert_called_once()
+
+    def test_personal_window_accepts_only_host_verified_bound_reference_metadata(self):
+        operation = "personal_open_restore"
+        with patch.object(bridge.subprocess, "run") as run:
+            for payload in (None, {"url": "about:blank"}, {"profile": "Personal"}):
+                self.assertEqual(bridge.request(operation, payload, 5), {"status": "invalid_request"})
+            run.assert_not_called()
+        reference = "9a112233-4455-4677-8889-aabbccddeeff.ffeeddcc-bbaa-4988-8776-554433221100"
+        verified = {"status": "safari_window_candidate", "focus": "restored", "personal_verified": True, "window_ref": reference}
+        unknown = {"status": "safari_window_unconfirmed"}
+        refusal = {"status": "safari_window_blocked", "reason": "personal_profile_required"}
+        already = {**verified, "focus": "already_safari"}
+        cases = [(verified, verified), (already, already), (refusal, refusal), (unknown, unknown),
+                 ({key: value for key, value in verified.items() if key != "window_ref"}, unknown),
+                 ({**verified, "personal_verified": 1}, unknown), ({**verified, "personal_verified": False}, unknown),
+                 ({**verified, "focus": "unconfirmed"}, unknown), ({**verified, "focus": "user_changed"}, unknown),
+                 ({**verified, "window_ref": reference + "\n"}, unknown), ({**verified, "window_ref": []}, unknown),
+                 ({**verified, "window_ref": reference.replace(".", "/")}, unknown), ({**verified, "url": "about:blank"}, unknown),
+                 ({**refusal, "window_ref": reference}, unknown),
+                 ({"status": "safari_window_candidate", "focus": "restored", "verification_required": True}, unknown)]
+        for reply, expected in cases:
+            def host(argv, **kwargs):
+                frame = json.loads(kwargs["input"])
+                self.assertEqual(set(frame), {"v", "id", "operation", "payload", "expires"})
+                self.assertEqual((frame["v"], frame["payload"]), (5, {}))
+                return subprocess.CompletedProcess(argv, 0, json.dumps({"v": 5, "id": frame["id"], **reply}).encode())
+
+            with self.subTest(reply=reply), patch.object(bridge.subprocess, "run", side_effect=host) as run:
+                self.assertEqual(bridge.request(operation, {}, 5), expected)
+                self.assertEqual(json.loads(run.call_args.kwargs["input"])["operation"], operation)
+                if reply == verified or reply == refusal:
+                    self.assertEqual(bridge.request("front_open_restore", {}, 5), unknown)
 
     def test_uninstall_plan_requires_user_action_without_dispatch(self):
         with patch.object(bridge.subprocess, "run") as run:

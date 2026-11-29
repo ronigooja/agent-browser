@@ -8,7 +8,8 @@ enum IPC {
     static let version: Int64 = 5
     static let limit = 65_536
     static let stateLimit = 262_144
-    static let operations: Set<String> = ["status", "find", "window_snapshot", "open", "read", "close", "list", "page", "tab", "front_open", "front_open_restore", "capture", "capture_chunk", "qualify_window", "qualify_window_diagnose", "run_background_js"]
+    static let operations: Set<String> = ["status", "find", "window_snapshot", "open", "read", "close", "list", "page", "tab", "front_open", "front_open_restore", "personal_open_restore", "capture", "capture_chunk", "qualify_window", "qualify_window_diagnose", "run_background_js"]
+    static let frontWindowVersion: Int64 = 3
     static let qualificationLifetime: Int64 = 120_000
     // Internal mailbox discriminator, never accepted as a Safari-supplied profile ID.
     static let defaultProfile = UUID(uuid: (0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1))
@@ -60,6 +61,7 @@ enum IPC {
         case foregroundUnverified = "foreground_unverified"
         case consoleUnverified = "console_unverified"
         case extensionNotFresh = "extension_not_fresh"
+        case personalProfileRequired = "personal_profile_required"
         case mailboxUnavailable = "mailbox_unavailable"
         case leaseExpired = "lease_expired"
         case permissionsUnverified = "permissions_unverified"
@@ -79,16 +81,35 @@ enum IPC {
         }
     }
 
-    static func frontWindowAnswer(_ answer: [String: Any], id: String) -> [String: Any] {
+    static func frontWindowProfileBlock(operation: String, profile: UUID) -> FrontWindowBlock? {
+        if operation == "front_open_restore" && profile == defaultProfile { return .extensionNotFresh }
+        if operation == "personal_open_restore" && profile != defaultProfile { return .personalProfileRequired }
+        return nil
+    }
+
+    static func frontWindowAnswer(_ answer: [String: Any], id: String, personalInstance: UUID? = nil) -> [String: Any] {
         if integer(answer["v"]) == version, answer["id"] as? String == id {
             let status = answer["status"] as? String
-            if Set(answer.keys) == ["v", "id", "status"], status == "safari_window_candidate" { return answer }
+            if status == "safari_window_candidate" {
+                if let instance = personalInstance {
+                    if Set(answer.keys) == ["v", "id", "status", "window_ref"],
+                       let ref = answer["window_ref"] as? String, personalWindowRef(ref, instance: instance) { return answer }
+                } else if Set(answer.keys) == ["v", "id", "status"] { return answer }
+            }
             if Set(answer.keys) == ["v", "id", "status", "reason"], status == "safari_window_blocked",
                let raw = answer["reason"] as? String, let reason = FrontWindowBlock(rawValue: raw), reason.allowedFromExtension {
                 return reason.response(id: id)
             }
         }
         return ["v": version, "id": id, "status": "safari_window_unconfirmed"]
+    }
+
+    private static func personalWindowRef(_ ref: String, instance: UUID) -> Bool {
+        let parts = ref.split(separator: ".", omittingEmptySubsequences: false)
+        guard parts.count == 2, parts[0].utf8.count == 36, parts[1].utf8.count == 36,
+              parts[0].lowercased() == instance.uuidString.lowercased(),
+              let nonce = UUID(uuidString: String(parts[1])) else { return false }
+        return parts[1].lowercased() == nonce.uuidString.lowercased()
     }
 
     static func frontWindowTrace(_ answer: [String: Any]) -> [String: Any] {
@@ -141,6 +162,11 @@ enum IPC {
         var qualificationArmID: UUID? = nil
         var frontGate: FrontGate? = nil
         var frontDispatchExpiry: Int64? = nil
+        var personalGrantReleased: Bool? = nil
+
+        func acceptsFrontWindow(_ sender: Binding, id: String, now: Int64) -> Bool {
+            frontGate != nil && profile == sender.profile && instance == sender.instance && accepts(sender, id: id, now: now)
+        }
 
         mutating func take(_ sender: Binding, now: Int64) -> Bool {
             guard expires > now, profile == sender.profile, claim == nil,

@@ -16,7 +16,8 @@ const viewportCrop = {x: 0, y: 0, width: 800, height: 600, viewport_width: 800, 
 
 async function harness({windows = [], grant = true, privateAccess = false, ignoreDocumentTarget = false,
   getAll, nativeMessage, checkPrivate, pageResult, captureImage, operationChangedDocument = false,
-  captureEvent, redirect, createdRedirect, qualificationEvent, qualificationThrows = false, checkGrant, focusPageSignal = "valid", initiallySelected = true} = {}) {
+  captureEvent, redirect, createdRedirect, qualificationEvent, qualificationThrows = false, checkGrant, focusPageSignal = "valid", initiallySelected = true,
+  personal = false, hideBootstrapURL = false} = {}) {
   let scripts = 0, creates = 0, closes = 0, focuses = 0, captures = 0;
   const windowCreates = [];
   let frameId = documentId;
@@ -33,7 +34,7 @@ async function harness({windows = [], grant = true, privateAccess = false, ignor
   const onRemoved = events(), onActivated = events(), onFocusChanged = events(), onCommitted = events(), onCreated = events();
   const onUpdated = events(), onReplaced = events(), onDetached = events(), onAttached = events();
   const requestStart = events(), requestRedirect = events(), requestDone = events(), requestError = events();
-  const profile = randomUUID();
+  const profile = personal ? "00000000-0000-0000-0000-000000000001" : randomUUID();
   const window = () => windows[0];
   const browser = {
     runtime: {id: "extension", getURL: name => `safari-extension://test/${name}`, onMessage: events(),
@@ -45,7 +46,8 @@ async function harness({windows = [], grant = true, privateAccess = false, ignor
       }},
     extension: {inIncognitoContext: false, isAllowedIncognitoAccess: checkPrivate || (async () => privateAccess)},
     permissions: {contains: checkGrant || (async () => grant)},
-    storage: {local: {get: async () => ({enabledProfile: initiallySelected ? profile : undefined}), set: async () => {}, remove: async () => {}}},
+    storage: {local: {get: async () => ({enabledProfile: initiallySelected ? profile : undefined,
+      ...(personal ? {defaultCapability: randomUUID()} : {})}), set: async () => {}, remove: async () => {}}},
     tabs: {onRemoved, onActivated, onUpdated, onReplaced, onDetached, onAttached,
       get: async id => window()?.tabs.find(tab => tab.id === id),
       create: async ({url: target, active, windowId}) => {
@@ -101,7 +103,7 @@ async function harness({windows = [], grant = true, privateAccess = false, ignor
         windowCreates.push(properties);
         if (qualificationThrows) throw Error("reply lost");
         const created = {id: 10, type: "normal", incognito: false, focused: properties.focused,
-          tabs: [{...existing, windowId: 10, url: qualificationEvent === "redirect" ? `${url}different` : properties.url,
+           tabs: [{...existing, windowId: 10, url: qualificationEvent === "redirect" ? `${url}different` : hideBootstrapURL ? undefined : properties.url,
             ...(qualificationEvent === "inactive" ? {active: false} : {}),
             ...(qualificationEvent === "pending" ? {pendingUrl: url} : {})}]};
         windows = [created];
@@ -142,6 +144,8 @@ async function harness({windows = [], grant = true, privateAccess = false, ignor
   await vm.runInContext("ready", context);
   const execute = vm.runInContext("execute", context);
   return {call: (operation, payload) => execute({operation, payload, expires: now + 10000}),
+    restore: () => execute({operation: "front_open_restore", payload: {}, expires: now + 10000}, undefined,
+      async () => ({status: "front_window_authorized", expires: now + 250})),
     poll: () => vm.runInContext("poll(enabledProfile)", context),
     closeWindows: () => { windows = []; },
     fireFocus: id => onFocusChanged.fire(id),
@@ -227,7 +231,7 @@ test("Personal uses a private binding credential only after opt-in in a regular 
   assert.match(connect.defaultCapability, /^[0-9a-f-]{36}$/);
   assert.equal(pull.defaultCapability, connect.defaultCapability);
   assert.equal(pull.defaultContext, true);
-  assert.equal(pull.frontWindow, 0);
+  assert.equal(pull.frontWindow, 3);
   assert.equal((await browser.popup("arm_qualification")).status, "regular_window_required");
   assert.equal(messages.some(x => x.phase === "arm_qualification"), false);
 
@@ -550,6 +554,26 @@ test("a matching guarded document can be read", async () => {
   assert.equal(read.status, "ok");
   assert.equal(read.text, "fixture");
   assert.equal(browser.counters().scripts, 3);
+});
+
+test("Personal creates a neutral window and opens only with its one-use proof after handback", async () => {
+  const b = await harness({personal: true, hideBootstrapURL: true});
+  const candidate = await b.restore();
+  assert.equal(candidate.status, "safari_window_candidate");
+  assert.equal(b.windowCreates[0].url, "about:blank");
+  b.fireFocus(-1);
+  const payload = {url, window_ref: candidate.window_ref};
+  assert.equal((await b.call("open", payload)).status, "ok");
+  assert.equal((await b.call("open", payload)).status, "window_snapshot_unavailable");
+  assert.equal(b.counters().creates, 1);
+});
+
+test("Personal refuses non-neutral or uncorrelated bootstrap windows", async () => {
+  for (const qualificationEvent of ["redirect", "other_window", "pending"]) {
+    const b = await harness({personal: true, qualificationEvent});
+    assert.equal((await b.restore()).status, "safari_window_unconfirmed");
+    assert.equal(b.counters().creates, 0);
+  }
 });
 
 test("explicit JavaScript runs asynchronously in the extension background", async () => {

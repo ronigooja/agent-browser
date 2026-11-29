@@ -15,7 +15,8 @@ func run(_ request: [String: Any], id: String) throws -> [String: Any] {
           let payload = request["payload"] as? [String: Any], let expires = IPC.integer(request["expires"]) else { return response("invalid_request") }
     let diagnostic = operation == "qualify_window_diagnose"
     let qualification = operation == "qualify_window"
-    let frontWindow = operation == "front_open_restore"
+    let personalWindow = operation == "personal_open_restore"
+    let frontWindow = personalWindow || operation == "front_open_restore"
     let traceFront = frontWindow && (request["trace_front_window"] as? Bool == true)
     var fields: Set<String> = ["v", "id", "operation", "payload", "expires"]
     if traceFront { fields.insert("trace_front_window") }
@@ -38,10 +39,8 @@ func run(_ request: [String: Any], id: String) throws -> [String: Any] {
     catch { return response("binding_unavailable") }
     defer { close(binding.0) }
     guard let profile = binding.2.profile else { return response("profile_required") }
-    if profile == IPC.defaultProfile {
-        if qualification { return blocked(.armMissingOrInvalid) }
-        if frontWindow { return IPC.FrontWindowBlock.extensionNotFresh.response(id: id) }
-    }
+    if qualification && profile == IPC.defaultProfile { return blocked(.armMissingOrInvalid) }
+    if let reason = IPC.frontWindowProfileBlock(operation: operation, profile: profile) { return reason.response(id: id) }
     if frontWindow { return runFrontWindow(id: id, profile: profile, browser: browser, expires: expires, deadline: deadline, trace: traceFront) }
     let kind = payload["kind"] as? String ?? ""
     let mutation = qualification || operation == "open" || operation == "close" || operation == "tab" || operation == "front_open" || operation == "run_background_js" ||
@@ -244,6 +243,7 @@ func run(_ request: [String: Any], id: String) throws -> [String: Any] {
 func runFrontWindow(id: String, profile: UUID, browser: NSRunningApplication?, expires: Int64, deadline: TimeInterval, trace: Bool) -> [String: Any] {
     func blocked(_ reason: IPC.FrontWindowBlock) -> [String: Any] { reason.response(id: id) }
     let uncertain: [String: Any] = ["v": IPC.version, "id": id, "status": "safari_window_unconfirmed"]
+    let personal = profile == IPC.defaultProfile
     let workspace = NSWorkspace.shared
     let events = FrontWindowEvents()
     let center = workspace.notificationCenter
@@ -298,6 +298,29 @@ func runFrontWindow(id: String, profile: UUID, browser: NSRunningApplication?, e
     }
     let leaseExpiry = min(expires, IPC.now + 4000)
     func live() -> Bool { ProcessInfo.processInfo.systemUptime < deadline && IPC.now < leaseExpiry }
+    // The lease bounds extension dispatch, not the brief attempt to return focus.
+    // The adapter allows 500 ms after its request deadline for the host to exit.
+    let personalObservationDeadline = deadline + 0.025
+    let personalObservationExpiry = leaseExpiry + 25
+    let personalRestoreDeadline = deadline + 0.225
+    let personalRestoreExpiry = leaseExpiry + 225
+    func restorePersonalFocus() -> String {
+        // The workspace can report Safari as current just before its notification arrives.
+        // Observe that narrow gap without treating a foreground snapshot alone as sufficient.
+        if binding.original != binding.safari {
+            let until = min(personalRestoreDeadline, ProcessInfo.processInfo.systemUptime + 0.05)
+            while IPC.now < personalRestoreExpiry, ProcessInfo.processInfo.systemUptime < until {
+                let current = RunningProcess(workspace.frontmostApplication)
+                if current == binding.original { break }
+                if current != binding.safari { return "user_changed" }
+                let observed = events.snapshot()
+                if observed.consoleChanged || !observed.activations.isEmpty || currentConsole() != binding.console { break }
+                RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.005))
+            }
+        }
+        return restoreFrontWindow(binding: binding, events: events, deadline: personalRestoreDeadline,
+                                  expires: personalRestoreExpiry, verifyProcesses: true)
+    }
     func beforeDispatchBlock() -> IPC.FrontWindowBlock? {
         let observed = events.snapshot()
         if observed.consoleChanged { return .consoleUnverified }
@@ -328,7 +351,7 @@ func runFrontWindow(id: String, profile: UUID, browser: NSRunningApplication?, e
             if let reason = beforeDispatchBlock() { return reason }
             guard live() else { return .leaseExpired }
             let now = IPC.now
-            guard let presence = state.presence, presence.sender.profile == profile, presence.frontWindowVersion == 3,
+            guard let presence = state.presence, presence.sender.profile == profile, presence.frontWindowVersion == IPC.frontWindowVersion,
                   presence.received <= now, presence.received >= now - 4000 else { return .extensionNotFresh }
             var frame: [String: Any] = ["v": IPC.version, "id": id, "operation": "front_open_restore",
                                         "payload": [String: Any](), "expires": leaseExpiry]
@@ -342,43 +365,68 @@ func runFrontWindow(id: String, profile: UUID, browser: NSRunningApplication?, e
         if let refusal { return blocked(refusal) }
     } catch { return blocked(.mailboxUnavailable) }
 
+    var mayHaveDispatched = false
+    var authorizedPersonalDispatch = false
+    func personalGrantWasReleased() -> Bool {
+        if mayHaveDispatched { return true }
+        guard authorizedPersonalDispatch else { return false }
+        return (try? IPC.access(root) { state, _ in
+            state.lease?.id == id && state.lease?.personalGrantReleased == true
+        }) == true
+    }
+    defer {
+        if personal && focusOutcome == "not_evaluated" && personalGrantWasReleased() {
+            // Never request Safari activation without a candidate. If Safari was actually
+            // activated, return focus only with the same native evidence as the success path.
+            focusOutcome = restorePersonalFocus()
+        }
+    }
+
     traceStage = "lease_published"
     repeat {
-        let observation: (Data?, IPC.FrontWindowBlock?)
+        let observation: (result: Data?, refusal: IPC.FrontWindowBlock?, claim: IPC.Binding?, personalGrantReleased: Bool)
         do {
             observation = try IPC.access(root) { state, update in
                 guard var lease = state.lease, lease.id == id else { throw IPCError("mailbox_unavailable") }
-                if let result = lease.result { return (result, nil) }
+                if let result = lease.result {
+                    let claim = (!personal || state.presence?.sender == lease.claim) ? lease.claim : nil
+                    return (result, nil, claim, lease.personalGrantReleased == true)
+                }
                 if lease.frontGate != .authorized {
                     if let reason = beforeDispatchBlock() ?? (live() ? nil : .leaseExpired) {
                         // Revoke under the same lock as authorization; a claim alone cannot dispatch.
                         state.lease = nil
                         update = true
-                        return (nil, reason)
+                        return (nil, reason, nil, false)
                     }
                     if lease.frontGate == .checking {
                         let now = IPC.now
-                        guard let presence = state.presence, presence.sender == lease.claim, presence.frontWindowVersion == 3,
+                        guard let presence = state.presence, presence.sender == lease.claim, presence.frontWindowVersion == IPC.frontWindowVersion,
                               presence.received <= now, presence.received >= now - 4000 else {
                             state.lease = nil
                             update = true
-                            return (nil, .extensionNotFresh)
+                            return (nil, .extensionNotFresh, nil, false)
                         }
                         lease.frontGate = .authorized
                         lease.frontDispatchExpiry = min(leaseExpiry, now + 250)
                         state.lease = lease
                         update = true
+                        if personal { authorizedPersonalDispatch = true }
                     }
                 }
-                return (nil, nil)
+                return (nil, nil, lease.claim, lease.personalGrantReleased == true)
             }
         } catch let error as IPCError where error.status == "busy" {
-            if !live() { return uncertain }
+            // A committed dispatch grant can have raced the final read. Allow one
+            // short observation margin, but never authorize a new dispatch here.
+            if !live() && (!personal || ProcessInfo.processInfo.systemUptime >= personalObservationDeadline ||
+                           IPC.now >= personalObservationExpiry) { return uncertain }
             RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.025))
             continue
         } catch { traceStage = "mailbox_error"; return uncertain }
-        if let refusal = observation.1 { return blocked(refusal) }
-        if let bytes = observation.0 {
+        mayHaveDispatched = mayHaveDispatched || observation.personalGrantReleased
+        if let refusal = observation.refusal { return blocked(refusal) }
+        if let bytes = observation.result {
             guard let result = try? IPC.object(bytes) else {
                 traceStage = "result_invalid"
                 if !live() { return uncertain }
@@ -387,10 +435,17 @@ func runFrontWindow(id: String, profile: UUID, browser: NSRunningApplication?, e
             }
             traceStage = "result_observed"
             if trace { extensionTrace = IPC.frontWindowTrace(result) }
-            var answer = IPC.frontWindowAnswer(trace ? IPC.withoutFrontWindowTrace(result) : result, id: id)
-            guard answer["status"] as? String == "safari_window_candidate" else { return answer }
+            let personalSender = (personal && observation.claim?.profile == profile) ? observation.claim : nil
+            var answer = IPC.frontWindowAnswer(trace ? IPC.withoutFrontWindowTrace(result) : result, id: id,
+                                               personalInstance: personalSender?.instance)
+            let status = answer["status"] as? String
+            if status == "safari_window_blocked" {
+                mayHaveDispatched = false
+                authorizedPersonalDispatch = false
+            }
+            guard status == "safari_window_candidate" else { return answer }
+            if personal && (!observation.personalGrantReleased || personalSender == nil || !live()) { return uncertain }
             if trace && extensionTrace["trace_stage"] as? String != "packaged_candidate" { return uncertain }
-            answer["verification_required"] = true
             RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.001))
             if live(), binding.original != binding.safari, beforeDispatchBlock() == nil,
                let safari = binding.safari.live {
@@ -401,12 +456,28 @@ func runFrontWindow(id: String, profile: UUID, browser: NSRunningApplication?, e
                     while live(), ProcessInfo.processInfo.systemUptime < until {
                         let observed = events.snapshot()
                         if observed.consoleChanged || !observed.activations.isEmpty || currentConsole() != binding.console { break }
+                        if personal {
+                            let current = RunningProcess(workspace.frontmostApplication)
+                            if current != binding.original && current != binding.safari {
+                                focusOutcome = "user_changed"
+                                return uncertain
+                            }
+                        }
                         RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.01))
                     }
                 }
             }
-            let focus = live() ? restoreFrontWindow(binding: binding, events: events, deadline: deadline, expires: leaseExpiry) : "unconfirmed"
+            let focus = personal ? restorePersonalFocus() :
+                live() ? restoreFrontWindow(binding: binding, events: events, deadline: deadline, expires: leaseExpiry) : "unconfirmed"
             focusOutcome = focus
+            if personal {
+                guard focus == "restored" || focus == "already_safari" else { return uncertain }
+                // The tab proof comes from the credentialed round trip; native focus
+                // observation alone cannot establish Safari profile placement.
+                answer["personal_verified"] = true
+            } else {
+                answer["verification_required"] = true
+            }
             answer["focus"] = focus
             return answer
         }
@@ -415,7 +486,8 @@ func runFrontWindow(id: String, profile: UUID, browser: NSRunningApplication?, e
     } while true
 }
 
-func restoreFrontWindow(binding: FrontBinding, events: FrontWindowEvents, deadline: TimeInterval, expires: Int64) -> String {
+func restoreFrontWindow(binding: FrontBinding, events: FrontWindowEvents, deadline: TimeInterval, expires: Int64,
+                        verifyProcesses: Bool = false) -> String {
     // Drain pending notifications before making the one permitted activation request.
     RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.001))
     let front = RunningProcess(NSWorkspace.shared.frontmostApplication)
@@ -442,7 +514,8 @@ func restoreFrontWindow(binding: FrontBinding, events: FrontWindowEvents, deadli
     repeat {
         let current = RunningProcess(NSWorkspace.shared.frontmostApplication)
         let after = events.snapshot()
-        guard !after.consoleChanged, currentConsole() == binding.console else { return "unconfirmed" }
+        guard !after.consoleChanged, currentConsole() == binding.console,
+              !verifyProcesses || (binding.original.live != nil && binding.safari.live != nil) else { return "unconfirmed" }
         guard after.activations == [binding.safari] || after.activations == [binding.safari, binding.original],
               current == binding.safari || current == binding.original else { return "user_changed" }
         if current == binding.original && after.activations == [binding.safari, binding.original] { return "restored" }
@@ -681,15 +754,30 @@ func verifyGate() -> Bool {
     var unsafeFrontWindow = frontWindow
     unsafeFrontWindow["payload"] = ["url": "https://example.com/private"]
     let frontCandidate: [String: Any] = ["v": IPC.version, "id": id, "status": "safari_window_candidate"]
+    let personalRef = instance.uuidString.lowercased() + "." + UUID().uuidString.lowercased()
+    let personalCandidate = frontCandidate.merging(["window_ref": personalRef]) { first, _ in first }
+    var unsafePersonalWindow = unsafeFrontWindow
+    unsafePersonalWindow["operation"] = "personal_open_restore"
     guard let frontExpired = try? run(frontWindow, id: id), frontExpired["status"] as? String == "safari_window_blocked",
            frontExpired["reason"] as? String == "lease_expired",
            let legacy = try? run(legacyFrontWindow, id: id), legacy["status"] as? String == "invalid_request",
            let unsafe = try? run(unsafeFrontWindow, id: id),
-          unsafe["status"] as? String == "invalid_request",
-          IPC.frontWindowAnswer(frontCandidate, id: id)["status"] as? String == "safari_window_candidate",
-          IPC.frontWindowAnswer(frontCandidate.merging(["ref": "unsafe"]) { first, _ in first }, id: id)["status"] as? String == "safari_window_unconfirmed",
-          IPC.frontWindowAnswer(IPC.FrontWindowBlock.extensionNotFresh.response(id: id), id: id)["status"] as? String == "safari_window_unconfirmed"
-          else { return false }
+           unsafe["status"] as? String == "invalid_request",
+           let unsafePersonal = try? run(unsafePersonalWindow, id: id), unsafePersonal["status"] as? String == "invalid_request",
+           IPC.frontWindowProfileBlock(operation: "personal_open_restore", profile: profile) == .personalProfileRequired,
+           IPC.frontWindowProfileBlock(operation: "personal_open_restore", profile: IPC.defaultProfile) == nil,
+           IPC.frontWindowProfileBlock(operation: "front_open_restore", profile: IPC.defaultProfile) == .extensionNotFresh,
+           IPC.frontWindowProfileBlock(operation: "front_open_restore", profile: profile) == nil,
+           IPC.frontWindowAnswer(frontCandidate, id: id)["status"] as? String == "safari_window_candidate",
+           IPC.frontWindowAnswer(personalCandidate, id: id, personalInstance: instance)["window_ref"] as? String == personalRef,
+           IPC.frontWindowAnswer(personalCandidate, id: id, personalInstance: wrongInstance.instance)["status"] as? String == "safari_window_unconfirmed",
+           IPC.frontWindowAnswer(personalCandidate, id: id)["status"] as? String == "safari_window_unconfirmed",
+           IPC.frontWindowAnswer(frontCandidate, id: id, personalInstance: instance)["status"] as? String == "safari_window_unconfirmed",
+           IPC.frontWindowAnswer(personalCandidate.merging(["personal_verified": true]) { first, _ in first }, id: id,
+                                 personalInstance: instance)["status"] as? String == "safari_window_unconfirmed",
+           IPC.frontWindowAnswer(frontCandidate.merging(["ref": "unsafe"]) { first, _ in first }, id: id)["status"] as? String == "safari_window_unconfirmed",
+           IPC.frontWindowAnswer(IPC.FrontWindowBlock.extensionNotFresh.response(id: id), id: id)["status"] as? String == "safari_window_unconfirmed"
+    else { return false }
     let safariProcess = RunningProcess(pid: 10, launched: Date(timeIntervalSince1970: 100), bundle: "com.apple.Safari")
     let reusedPID = RunningProcess(pid: 10, launched: Date(timeIntervalSince1970: 101), bundle: "com.apple.Safari")
     let activations = FrontWindowEvents()
@@ -703,6 +791,11 @@ func verifyGate() -> Bool {
     consoleChanged.recordActivation(safariProcess)
     consoleChanged.markConsoleChange()
     guard !consoleChanged.allowsRestore(after: safariProcess) else { return false }
+    let switchBack = FrontWindowEvents()
+    switchBack.recordActivation(safariProcess)
+    switchBack.recordActivation(RunningProcess(pid: 20, launched: Date(timeIntervalSince1970: 100), bundle: "some.other.app"))
+    switchBack.recordActivation(safariProcess)
+    guard !switchBack.allowsRestore(after: safariProcess) else { return false }
     // A slash-only base64 chunk must not expand beyond the native message limit.
     let chunk = String(repeating: "/", count: 48_000)
     guard let frame = try? IPC.json(["v": IPC.version, "id": id, "status": "ok", "data": chunk, "next_offset": chunk.count]),
@@ -715,6 +808,12 @@ func verifyGate() -> Bool {
           !lease.accepts(target, id: id, now: 200), lease.accepts(target, id: id, now: 100) else { return false }
     lease.result = Data()
     guard !lease.accepts(target, id: id, now: 100) else { return false }
+    let personal = IPC.Binding(profile: IPC.defaultProfile, instance: instance)
+    var personalLease = IPC.Lease(id: id, profile: IPC.defaultProfile, instance: instance, expires: 200,
+                                  request: Data(), claim: nil, result: nil, frontGate: .ready)
+    guard personalLease.take(personal, now: 100), personalLease.acceptsFrontWindow(personal, id: id, now: 100),
+          !personalLease.acceptsFrontWindow(target, id: id, now: 100),
+          !personalLease.acceptsFrontWindow(personal, id: id, now: 200), personalLease.personalGrantReleased == nil else { return false }
     let arm = IPC.QualificationArm(sender: target, id: UUID(), expires: 20_000)
     let fresh = IPC.Presence(sender: target, received: 10_000)
     var qualified = IPC.State(presence: fresh, qualificationArm: arm)
