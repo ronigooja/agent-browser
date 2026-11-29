@@ -36,7 +36,6 @@ SAFARI_RESTORE_BLOCKERS = frozenset(("extension_required", "extension_pending", 
                                    "extension_ambiguous", "permission_required", "profile_required",
                                    "binding_unavailable", "private_access_enabled_or_unverified", "busy",
                                    "backend_unavailable"))
-WINDOW_SELECTION_BLOCKERS = frozenset(("no_regular_window", "no_unique_focused_window", "window_snapshot_unavailable"))
 PAGE_MESSAGES = {
     "login_required": "Complete sign-in in the browser yourself. Then open the intended page and use session_tab.",
     "verification_required": "Complete human verification in the browser yourself, then retry the same read.",
@@ -218,29 +217,32 @@ class BrowserService:
             return dict(snapshot, status=failure)
         return self.open_in_window(browser, url, window_ref)
 
-    def open_in_window(self, browser, url, window_ref, *, personal_bootstrap=False):
-        operation = "personal_bootstrap_open" if personal_bootstrap else "open"
-        reply = self.request(browser, operation, {"url": url, "window_ref": window_ref}, 19 if personal_bootstrap else REQUEST_TIMEOUT)
+    def open_in_window(self, browser, url, window_ref):
+        reply = self.request(browser, "open", {"url": url, "window_ref": window_ref})
         if reply["status"] == "ok" and reply.get("created") is not True:
             return {"status": "browser_error"}
         return reply
 
-    def restore_safari_for_read(self):
-        """Attempt a neutral Personal window once; return its verified ref or a blocker."""
-        reply = self.request("safari", "personal_open_restore", {}, 8)
-        status, ref = reply["status"], reply.get("window_ref")
-        if (status == "safari_window_candidate" and reply.get("personal_verified") is True
-                and reply.get("focus") in ("restored", "already_safari")
-                and isinstance(ref, str) and 0 < len(ref) <= 128):
-            return ref, None
+    def restore_safari_for_read(self, url):
+        """Open the target once; trust only a verified Personal open and handback."""
+        reply = self.request("safari", "personal_open_target_restore", {"url": url}, 8)
+        status = reply["status"]
+        if (status == "ok" and reply.get("created") is True and reply.get("personal_verified") is True
+                and reply.get("focus") in ("restored", "already_safari", "unchanged")):
+            try:
+                if not Tab.from_reply(reply.get("tab")).private:
+                    return reply, None
+            except ValueError:
+                pass
         if status == "safari_window_blocked":
             reason = reply.get("reason")
             if reason == "personal_profile_required":
                 return None, result(status, "safari", "This restore is available only for Safari’s Personal profile. Open a regular window in the intended profile before retrying the original read.", reason=reason)
-            return None, result(status, "safari", "Safari blocked the Personal window restore. Open a regular window in the intended profile before retrying the original read.")
+            return None, result(status, "safari", "Safari blocked opening the requested page in a new Personal window. No automatic retry was attempted.",
+                                **({"reason": reason} if isinstance(reason, str) else {}))
         if status in SAFARI_RESTORE_BLOCKERS:
             return None, blocker("safari", reply)
-        return None, result("safari_window_unconfirmed", "safari", "Safari may have opened a window, but the verified Personal window reference or focus outcome was unavailable. Inspect Safari without retrying the restore or opening the target URL automatically.")
+        return None, result("safari_window_unconfirmed", "safari", "Safari may have opened the requested page, but the exact Personal tab or focus handback could not be verified. Inspect Safari; do not automatically retry or open another tab.")
 
     def cleanup(self, args, scope):
         if not isinstance(args, dict) or set(args) != {"cleanup_token"} or not token_valid(args["cleanup_token"]):
@@ -278,7 +280,7 @@ class BrowserService:
 
     def read(self, args, scope):
         allowed = {"browser", "url", "mode", "url_policy", "candidate_token", "resume_token",
-                   "selector", "wait_for_selector", "include_links", "allow_safari_window_restore"}
+                   "selector", "wait_for_selector", "include_links"}
         if not isinstance(args, dict) or args.keys() - allowed:
             raise ValueError("Invalid read_page arguments.")
         url = args.get("url")
@@ -289,8 +291,6 @@ class BrowserService:
         browser, mode, policy = args.get("browser"), args.get("mode", MODES[0]), args.get("url_policy", POLICIES[0])
         if mode not in MODES or policy not in POLICIES or type(args.get("include_links", False)) is not bool:
             raise ValueError("Invalid mode, url_policy, or include_links.")
-        if type(args.get("allow_safari_window_restore", False)) is not bool:
-            raise ValueError("allow_safari_window_restore must be a boolean.")
         for name in ("selector", "wait_for_selector"):
             if name in args:
                 value = args[name]
@@ -373,20 +373,9 @@ class BrowserService:
                     return result("open_tab_required", browser, "Ask the user to open the exact URL in the intended browser/profile, then try again.")
                 opened = self.open_background(browser, url)
                 if browser == "safari" and opened["status"] == "no_regular_window":
-                    if not args.get("allow_safari_window_restore", False):
-                        return result("no_regular_window", browser,
-                                      "No foreground fallback was attempted. Unless the user is targeting a named Safari profile, "
-                                      "ask whether they authorize briefly activating Safari to open one neutral Personal window "
-                                      "and return focus to the original app. Only if they explicitly approve, retry the original "
-                                      "public_background read with allow_safari_window_restore=true. If they decline or need a "
-                                      "named profile, ask them to open a regular window in the intended profile.")
-                    window_ref, failure = self.restore_safari_for_read()
+                    opened, failure = self.restore_safari_for_read(url)
                     if failure:
                         return failure
-                    # Use only the bound bootstrap ref, not a newly selected window.
-                    opened = self.open_in_window(browser, url, window_ref, personal_bootstrap=True)
-                    if opened["status"] in WINDOW_SELECTION_BLOCKERS:
-                        return result(opened["status"], browser, "A Personal window was verified, but the background open could not verify an eligible window. Inspect Safari; no further restore was attempted.")
                 if opened["status"] != "ok":
                     return blocker(browser, opened)
                 tab = Tab.from_reply(opened.get("tab"))
@@ -403,7 +392,7 @@ class BrowserService:
                     if token:
                         fields["cleanup_token"] = token
                 if "cleanup_token" not in fields:
-                    fields["cleanup_note"] = "The created tab cannot be safely identified for automated cleanup; leave it open."
+                    fields["cleanup_note"] = "The created tab cannot be safely closed automatically; leave it open."
                 reason = url_mismatch(tab.url, expected, policy)
                 if reason and not redirect_tracking:
                     return mismatch(browser, reason, tab.url)

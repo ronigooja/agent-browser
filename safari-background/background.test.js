@@ -31,7 +31,7 @@ async function harness({windows = [], grant = true, privateAccess = false, ignor
       return response;
     }};
   };
-  const onRemoved = events(), onActivated = events(), onFocusChanged = events(), onCommitted = events(), onCreated = events();
+  const onRemoved = events(), onActivated = events(), onFocusChanged = events(), onCommitted = events(), onCreated = events(), onTabCreated = events();
   const onUpdated = events(), onReplaced = events(), onDetached = events(), onAttached = events();
   const requestStart = events(), requestRedirect = events(), requestDone = events(), requestError = events();
   let deferredCreated, populatedSnapshots = 0;
@@ -51,7 +51,7 @@ async function harness({windows = [], grant = true, privateAccess = false, ignor
     storage: {local: {get: async () => ({enabledProfile: initiallySelected ? profile : undefined,
       ...(personal ? {defaultCapability: randomUUID()} : {}), ...storage}), set: async data => Object.assign(storage, data),
       remove: async key => { delete storage[key]; }}},
-    tabs: {onRemoved, onActivated, onUpdated, onReplaced, onDetached, onAttached,
+    tabs: {onCreated: onTabCreated, onRemoved, onActivated, onUpdated, onReplaced, onDetached, onAttached,
       get: async id => window()?.tabs.find(tab => tab.id === id),
       create: async ({url: target, active, windowId}) => {
         creates++;
@@ -110,10 +110,18 @@ async function harness({windows = [], grant = true, privateAccess = false, ignor
         windowCreates.push(properties);
         if (qualificationThrows) throw Error("reply lost");
         const created = {id: 10, type: "normal", incognito: false, focused: properties.focused,
-           tabs: [{...existing, windowId: 10, url: qualificationEvent === "redirect" ? `${url}different` : properties.url,
+           tabs: [{...existing, windowId: 10, url: qualificationEvent === "redirect" ? `${url}different` : (createdRedirect ?? properties.url),
             ...(qualificationEvent === "inactive" ? {active: false} : {}),
             ...(qualificationEvent === "pending" ? {pendingUrl: url} : {})}]};
         windows = [created];
+        onTabCreated.fire(created.tabs[0]);
+        if (createdRedirect) {
+          const event = {frameId: 0, tabId: created.tabs[0].id, requestId: "initial", url: properties.url};
+          requestStart.fire(event);
+          requestRedirect.fire({...event, statusCode: 302, redirectUrl: createdRedirect});
+          onCommitted.fire({...event, url: createdRedirect, documentId: frameId});
+          requestDone.fire(event);
+        }
          if (delayedWindowCreated) deferredCreated = created;
          else onCreated.fire(qualificationEvent === "other_window" ? {id: 11} : created);
         if (qualificationEvent === "focus") onFocusChanged.fire(10);
@@ -152,12 +160,13 @@ async function harness({windows = [], grant = true, privateAccess = false, ignor
   await vm.runInContext("ready", context);
   const execute = vm.runInContext("execute", context);
   return {call: (operation, payload) => execute({operation, payload, expires: now + 10000}),
-    restore: () => {
-      vm.runInContext(`bindingRevision = ${JSON.stringify(binding)}`, context);
-      return execute({operation: "front_open_restore", payload: {}, expires: now + 10000}, undefined,
-        async () => ({status: "front_window_authorized", expires: now + 250}));
-    },
-    resetBootstrapMemory: () => vm.runInContext("personalBootstrap = undefined; windowRefs.clear()", context),
+     restorePersonal: (target, handback = async () => ({status: "personal_handback_verified"})) => {
+       vm.runInContext(`bindingRevision = ${JSON.stringify(binding)}`, context);
+       return execute({operation: "personal_open_target_restore", payload: {url: target}, expires: now + 10000}, undefined,
+         async () => ({status: "front_window_authorized", expires: now + 250}), handback);
+     },
+     replaceDocument: () => { frameId = randomUUID(); onCommitted.fire({tabId: window().tabs[0].id, frameId: 0, documentId: frameId}); },
+     replaceTab: () => { onReplaced.fire(window().tabs[0].id, window().tabs[0].id); },
     renumberWindows: () => { windows = windows.map(w => ({...w, id: w.id + 50,
       tabs: w.tabs.map(t => ({...t, id: t.id + 50, windowId: w.id + 50}))})); },
     poll: () => vm.runInContext("poll(enabledProfile)", context),
@@ -245,7 +254,7 @@ test("Personal uses a private binding credential only after opt-in in a regular 
   assert.match(connect.defaultCapability, /^[0-9a-f-]{36}$/);
   assert.equal(pull.defaultCapability, connect.defaultCapability);
   assert.equal(pull.defaultContext, true);
-  assert.equal(pull.frontWindow, 3);
+  assert.equal(pull.frontWindow, 4);
   assert.equal((await browser.popup("arm_qualification")).status, "regular_window_required");
   assert.equal(messages.some(x => x.phase === "arm_qualification"), false);
 
@@ -570,28 +579,116 @@ test("a matching guarded document can be read", async () => {
   assert.equal(browser.counters().scripts, 3);
 });
 
-test("Personal creates a neutral window and opens only with its one-use proof after handback", async () => {
+test("Personal opens the exact requested URL once and returns the pinned tab after native handback", async () => {
+  const target = "https://requested.test/path?story=1#main";
   const b = await harness({personal: true, delayedWindowCreated: true});
-  const candidate = await b.restore();
+  let handbacks = 0;
+  const candidate = await b.restorePersonal(target, async () => {
+    handbacks++;
+    assert.deepEqual({...b.windowCreates[0]}, {url: target, type: "normal", focused: true, incognito: false});
+    assert.equal(b.counters().scripts, 0);
+    b.fireFocus(-1);
+    return {status: "personal_handback_verified"};
+  });
   assert.equal(candidate.status, "safari_window_candidate");
-  assert.equal(b.windowCreates[0].url, `https://example.com/#agent-browser-personal-${candidate.window_ref}`);
-  b.fireFocus(-1);
-  b.resetBootstrapMemory();
-  b.renumberWindows();
-  const payload = {url, window_ref: candidate.window_ref};
-  assert.equal((await b.call("personal_bootstrap_open", {...payload, window_ref: `${b.instance}.${randomUUID()}`})).status, "window_snapshot_unavailable");
-  assert.equal((await b.call("personal_bootstrap_open", payload)).status, "ok");
-  assert.equal(b.counters().creates, 1);
+  assert.equal(candidate.tab.url, target);
+  assert.equal(candidate.created, true);
+  assert.equal(candidate.ownership, undefined);
+  const read = {ref: candidate.tab.ref, expected_url: target};
+  assert.equal((await b.call("read", read)).status, "ok");
+  b.replaceDocument();
+  assert.equal((await b.call("read", read)).status, "target_changed");
+  const found = await b.call("find", {url: target});
+  assert.notEqual(found.tabs[0].ref, candidate.tab.ref);
+  assert.equal(handbacks, 1);
+  assert.equal(b.windowCreates.length, 1);
+  assert.equal(b.counters().creates, 0);
 });
 
-test("Personal refuses non-neutral or uncorrelated bootstrap windows", async () => {
+test("Personal rejects unverified navigation or identity changes rather than reopening", async () => {
   for (const qualificationEvent of ["redirect", "other_window", "pending"]) {
     const b = await harness({personal: true, qualificationEvent});
-    assert.equal((await b.restore()).status, "safari_window_unconfirmed");
+    assert.equal((await b.restorePersonal("https://requested.test/")).status, "safari_window_unconfirmed");
     assert.equal(b.counters().creates, 0);
+    assert.equal(b.windowCreates.length, 1);
+  }
+  for (const change of ["replaceDocument", "replaceTab", "changeProfile", "closeWindows", "denied"]) {
+    const b = await harness({personal: true});
+    const result = await b.restorePersonal("https://requested.test/", async () => {
+      b[change]?.();
+      return {status: change === "denied" ? "result_rejected" : "personal_handback_verified"};
+    });
+    assert.equal(result.status, "safari_window_unconfirmed", change);
+    assert.equal(result.tab, undefined);
+    assert.equal(b.windowCreates.length, 1);
   }
 });
 
+test("Personal rebinds silently renumbered IDs only when Safari reports the same document", async () => {
+  const target = "https://requested.test/";
+  for (const sameDocument of [true, false]) {
+    const b = await harness({personal: true});
+    const result = await b.restorePersonal(target, async () => {
+      b.renumberWindows();
+      if (!sameDocument) b.replaceDocument();
+      return {status: "personal_handback_verified"};
+    });
+    assert.equal(result.status, sameDocument ? "safari_window_candidate" : "safari_window_unconfirmed");
+    if (sameDocument) assert.equal((await b.call("read", {ref: result.tab.ref, expected_url: target})).status, "ok");
+    assert.equal(b.windowCreates.length, 1);
+  }
+});
+
+test("Personal preserves confirmed HTTP redirect evidence for the same document", async () => {
+  const source = "http://requested.test/start", final = "https://destination.test/final";
+  const b = await harness({personal: true, createdRedirect: final});
+  const candidate = await b.restorePersonal(source);
+  assert.equal(candidate.status, "safari_window_candidate");
+  assert.equal(candidate.redirect_tracking, true);
+  assert.equal(candidate.tab.url, final);
+  const result = await b.call("read", {ref: candidate.tab.ref, expected_url: source, follow_redirects: true});
+  assert.equal(result.status, "ok");
+  assert.equal(result.final_url, final);
+  assert.equal(result.redirected, true);
+});
+
+test("Personal requires the connected profile, the target payload and an unfiltered zero-window snapshot", async () => {
+  const target = "https://requested.test/";
+  const named = await harness();
+  assert.equal((await named.restorePersonal(target)).reason, "permissions_unverified");
+  const personal = await harness({personal: true, windows: [{type: "popup", incognito: true}]});
+  assert.equal((await personal.call("personal_open_target_restore", {})).status, "invalid_request");
+  assert.equal((await personal.call("personal_open_restore", {})).status, "invalid_request");
+  assert.equal((await personal.call("personal_bootstrap_open", {url: target})).status, "invalid_request");
+  assert.equal((await personal.restorePersonal(target)).reason, "extension_windows_present");
+  assert.equal(named.windowCreates.length + personal.windowCreates.length, 0);
+});
+
+test("Personal sends its candidate only after a handback on the same credentialed mailbox claim", async () => {
+  const id = "a".repeat(32), target = "https://requested.test/", phases = [];
+  let b, answer;
+  b = await harness({personal: true, nativeMessage: message => {
+    const {phase, instance} = message;
+    phases.push(phase);
+    assert.equal(message.defaultContext, true);
+    assert.equal(typeof message.defaultCapability, "string");
+    assert.equal(message.selectedProfile, b.profile);
+    if (phase === "pull") return {status: "claimed", profile: b.profile, instance,
+      request: {v: 5, id, operation: "personal_open_target_restore", payload: {url: target}, expires: Date.now() + 10000}};
+    assert.equal(message.id, id);
+    if (phase === "check_front_window") return {status: "front_window_authorized", expires: Date.now() + 10000};
+    if (phase === "check_personal_handback") {
+      assert.equal(b.windowCreates[0].url, target);
+      return {status: "personal_handback_verified"};
+    }
+    answer = message.answer;
+    return {status: "accepted"};
+  }});
+  await b.poll();
+  assert.deepEqual(phases, ["pull", "check_front_window", "check_personal_handback", "result"]);
+  assert.equal(answer.status, "safari_window_candidate");
+  assert.ok(answer.tab.ref.startsWith(`${b.instance}.`));
+});
 test("explicit JavaScript runs asynchronously in the extension background", async () => {
   const harnessBrowser = await harness({windows: windowWithTab()});
   const script = source => harnessBrowser.call("run_background_js", {source});

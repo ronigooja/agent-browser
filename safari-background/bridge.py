@@ -4,17 +4,18 @@ import json
 import math
 import os
 from pathlib import Path
-import re
 import secrets
 import subprocess
 import time
+
+from browser_policy import url_key
 
 
 LIMIT = 65536
 VERSION = 5
 MAX_TIMEOUT = 300
 OPERATIONS = {"status", "find", "window_snapshot", "open", "read", "close", "list", "page", "tab", "front_open", "capture", "capture_chunk",
-              "qualify_window", "qualify_window_diagnose", "front_open_restore", "personal_open_restore", "personal_bootstrap_open", "run_background_js"}
+              "qualify_window", "qualify_window_diagnose", "front_open_restore", "personal_open_target_restore", "run_background_js"}
 PAGE_MUTATIONS = ("click", "scroll", "fill", "select", "press", "submit")
 QUALIFICATION_BLOCK_REASONS = frozenset((
     "arm_missing_or_invalid", "safari_not_running", "foreground_unverified", "screen_capture_unavailable",
@@ -31,8 +32,6 @@ FRONT_WINDOW_BLOCK_REASONS = frozenset((
     "lease_expired", "permissions_unverified", "window_snapshot_unavailable", "extension_windows_present",
 ))
 PERSONAL_WINDOW_BLOCK_REASONS = FRONT_WINDOW_BLOCK_REASONS | {"personal_profile_required"}
-UUID_PATTERN = r"[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}"
-PERSONAL_WINDOW_REF = re.compile(rf"{UUID_PATTERN}\.{UUID_PATTERN}")
 DEFAULT_BINARY = Path.home() / "Applications/AgentBrowserSafari.app/Contents/MacOS/AgentBrowserSafari"
 
 
@@ -60,12 +59,19 @@ def request(operation, payload, timeout, *, trace_front_window=False):
         return {"status": "invalid_request"}
     qualification = operation == "qualify_window"
     diagnostic = operation == "qualify_window_diagnose"
-    personal_window = operation == "personal_open_restore"
+    personal_window = operation == "personal_open_target_restore"
     front_window = personal_window or operation == "front_open_restore"
     if type(trace_front_window) is not bool or (trace_front_window and not front_window):
         return {"status": "invalid_request"}
-    if (qualification or diagnostic or front_window) and payload:
+    if (qualification or diagnostic or operation == "front_open_restore") and payload:
         return {"status": "invalid_request"}
+    if personal_window:
+        try:
+            if set(payload) != {"url"}:
+                raise ValueError
+            url_key(payload["url"])
+        except ValueError:
+            return {"status": "invalid_request"}
     frame = {}
     if trace_front_window:
         frame["trace_front_window"] = True
@@ -75,7 +81,7 @@ def request(operation, payload, timeout, *, trace_front_window=False):
     message_id = secrets.token_hex(16)
     expires = math.ceil((time.time() + timeout) * 1000)
     uncertain = ("safari_window_unconfirmed" if front_window else "unconfirmed" if qualification else
-                 "open_unconfirmed" if operation in ("open", "personal_bootstrap_open") else "cleanup_unconfirmed" if operation == "close"
+                 "open_unconfirmed" if operation == "open" else "cleanup_unconfirmed" if operation == "close"
                   else "action_unconfirmed" if operation in ("tab", "front_open", "run_background_js") or (
                      operation == "page" and payload.get("kind") in PAGE_MUTATIONS) else None)
     try:
@@ -106,11 +112,12 @@ def request(operation, payload, timeout, *, trace_front_window=False):
             return {"status": reply["status"]}
         if front_window:
             status = reply["status"]
-            if (personal_window and set(reply) == {"v", "id", "status", "focus", "personal_verified", "window_ref"}
-                    and status == "safari_window_candidate" and reply["personal_verified"] is True
-                    and reply["focus"] in ("restored", "already_safari")
-                    and isinstance(reply["window_ref"], str) and PERSONAL_WINDOW_REF.fullmatch(reply["window_ref"])):
-                return {"status": status, "focus": reply["focus"], "personal_verified": True, "window_ref": reply["window_ref"]}
+            required = {"v", "id", "status", "focus", "personal_verified", "created", "tab"}
+            if (personal_window and required <= reply.keys() <= required | {"redirect_tracking"}
+                    and status == "ok" and reply["personal_verified"] is True and reply["created"] is True
+                    and reply["focus"] in ("restored", "already_safari", "unchanged") and isinstance(reply["tab"], dict)
+                    and ("redirect_tracking" not in reply or reply["redirect_tracking"] is True)):
+                return {key: value for key, value in reply.items() if key not in ("v", "id")}
             if (not personal_window and set(reply) == {"v", "id", "status", "focus", "verification_required"}
                     and status == "safari_window_candidate" and reply["verification_required"] is True
                     and reply["focus"] in ("restored", "already_safari", "user_changed", "unconfirmed")):

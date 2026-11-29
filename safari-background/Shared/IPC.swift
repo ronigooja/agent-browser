@@ -8,8 +8,9 @@ enum IPC {
     static let version: Int64 = 5
     static let limit = 65_536
     static let stateLimit = 262_144
-    static let operations: Set<String> = ["status", "find", "window_snapshot", "open", "read", "close", "list", "page", "tab", "front_open", "front_open_restore", "personal_open_restore", "personal_bootstrap_open", "capture", "capture_chunk", "qualify_window", "qualify_window_diagnose", "run_background_js"]
-    static let frontWindowVersion: Int64 = 3
+    static let personalOpenOperation = "personal_open_target_restore"
+    static let operations: Set<String> = ["status", "find", "window_snapshot", "open", "read", "close", "list", "page", "tab", "front_open", "front_open_restore", personalOpenOperation, "capture", "capture_chunk", "qualify_window", "qualify_window_diagnose", "run_background_js"]
+    static let frontWindowVersion: Int64 = 4
     static let qualificationLifetime: Int64 = 120_000
     // Internal mailbox discriminator, never accepted as a Safari-supplied profile ID.
     static let defaultProfile = UUID(uuid: (0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1))
@@ -83,7 +84,7 @@ enum IPC {
 
     static func frontWindowProfileBlock(operation: String, profile: UUID) -> FrontWindowBlock? {
         if operation == "front_open_restore" && profile == defaultProfile { return .extensionNotFresh }
-        if operation == "personal_open_restore" && profile != defaultProfile { return .personalProfileRequired }
+        if operation == personalOpenOperation && profile != defaultProfile { return .personalProfileRequired }
         return nil
     }
 
@@ -92,8 +93,13 @@ enum IPC {
             let status = answer["status"] as? String
             if status == "safari_window_candidate" {
                 if let instance = personalInstance {
-                    if Set(answer.keys) == ["v", "id", "status", "window_ref"],
-                       let ref = answer["window_ref"] as? String, personalWindowRef(ref, instance: instance) { return answer }
+                    var fields: Set<String> = ["v", "id", "status", "tab", "created"]
+                    if answer["redirect_tracking"] != nil { fields.insert("redirect_tracking") }
+                    if Set(answer.keys) == fields, trueBoolean(answer["created"]),
+                       (answer["redirect_tracking"] == nil || trueBoolean(answer["redirect_tracking"])),
+                       let tab = answer["tab"] as? [String: Any], Set(tab.keys) == ["ref", "url", "title"],
+                       let ref = tab["ref"] as? String, instanceRef(ref, instance: instance), validHTTPURL(tab["url"]),
+                       let title = tab["title"] as? String, title.utf16.count <= 500 { return answer }
                 } else if Set(answer.keys) == ["v", "id", "status"] { return answer }
             }
             if Set(answer.keys) == ["v", "id", "status", "reason"], status == "safari_window_blocked",
@@ -104,7 +110,22 @@ enum IPC {
         return ["v": version, "id": id, "status": "safari_window_unconfirmed"]
     }
 
-    private static func personalWindowRef(_ ref: String, instance: UUID) -> Bool {
+    static func validHTTPURL(_ value: Any?) -> Bool {
+        guard let value = value as? String, value.utf16.count <= 4096,
+              value.lowercased().hasPrefix("https://") || value.lowercased().hasPrefix("http://"),
+              !value.contains("\\"), !value.unicodeScalars.contains(where: {
+                  $0.value <= 32 || $0.value == 127 || CharacterSet.whitespacesAndNewlines.contains($0)
+              }), let parts = URLComponents(string: value), let host = parts.host, !host.isEmpty,
+              parts.user == nil, parts.password == nil else { return false }
+        return true
+    }
+
+    private static func trueBoolean(_ value: Any?) -> Bool {
+        guard let n = value as? NSNumber, CFGetTypeID(n) == CFBooleanGetTypeID() else { return false }
+        return n.boolValue
+    }
+
+    private static func instanceRef(_ ref: String, instance: UUID) -> Bool {
         let parts = ref.split(separator: ".", omittingEmptySubsequences: false)
         guard parts.count == 2, parts[0].utf8.count == 36, parts[1].utf8.count == 36,
               parts[0].lowercased() == instance.uuidString.lowercased(),
@@ -128,6 +149,7 @@ enum IPC {
     }
 
     enum FrontGate: String, Codable { case ready, checking, authorized }
+    enum PersonalHandback: String, Codable { case requested, verified }
 
     struct Binding: Codable, Equatable {
         let profile: UUID
@@ -163,9 +185,15 @@ enum IPC {
         var frontGate: FrontGate? = nil
         var frontDispatchExpiry: Int64? = nil
         var personalGrantReleased: Bool? = nil
+        var personalHandback: PersonalHandback? = nil
 
         func acceptsFrontWindow(_ sender: Binding, id: String, now: Int64) -> Bool {
             frontGate != nil && profile == sender.profile && instance == sender.instance && accepts(sender, id: id, now: now)
+        }
+
+        func acceptsPersonalHandback(_ sender: Binding, id: String, now: Int64) -> Bool {
+            sender.profile == IPC.defaultProfile && frontGate == .authorized && personalGrantReleased == true &&
+                acceptsFrontWindow(sender, id: id, now: now)
         }
 
         mutating func take(_ sender: Binding, now: Int64) -> Bool {
@@ -181,16 +209,9 @@ enum IPC {
     }
 
     struct State: Codable {
-        struct PersonalReceipt: Codable {
-            let ref: String
-            let revision: UUID
-            let expires: Int64
-            let foregroundPID: Int32
-        }
         var presence: Presence? = nil
         var lease: Lease? = nil
         var qualificationArm: QualificationArm? = nil
-        var personalReceipt: PersonalReceipt? = nil
 
         mutating func takeQualification(for profile: UUID, now: Int64) -> QualificationArm? {
             let arm = qualificationArm

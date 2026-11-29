@@ -44,14 +44,8 @@ let lastCreatedWindow;
 let positiveWindowFocusEpoch = 0;
 const windowRefs = new Map();
 let windowSnapshotEpoch = 0;
-let personalBootstrap;
-// Safari can replace a window containing only an extension page with the Start Page
-// on activation. This fixed HTTPS page keeps the marker in a local-only fragment.
-const bootstrapURL = ref => `https://example.com/#agent-browser-personal-${ref}`;
-
-function forgetBootstrap(id) {
-  if (personalBootstrap?.tab === id) personalBootstrap = undefined;
-}
+const personalOpenOperation = "personal_open_target_restore";
+const frontWindowOperations = new Set(["front_open_restore", personalOpenOperation]);
 
 const native = (phase, extra = {}) => browser.runtime.sendNativeMessage(app, {v: version, phase, instance, ...extra});
 const routed = (profile, phase, extra = {}) => native(phase, profile === defaultProfile ? {
@@ -90,8 +84,7 @@ function validPayload(operation, data) {
   if (operation === "find") return only("url", "include_private") && !!httpURL(data.url) &&
     (!("include_private" in data) || data.include_private === true);
   if (operation === "open") return only("url", "window_ref") && !!httpURL(data.url) && ref(data.window_ref);
-  if (operation === "personal_bootstrap_open") return only("url", "window_ref") && !!httpURL(data.url) && ref(data.window_ref);
-  if (operation === "front_open") return only("url") && !!httpURL(data.url);
+  if (operation === "front_open" || operation === personalOpenOperation) return only("url") && !!httpURL(data.url);
   if (operation === "tab") return pinned() && only("ref", "expected_url", "kind", "url") &&
     ["navigate", "activate", "close"].includes(data.kind) && (data.kind === "navigate" ? !!httpURL(data.url) : !("url" in data));
   if (operation === "capture") return pinned() && only("ref", "expected_url", "selector") &&
@@ -140,7 +133,6 @@ async function siteAccessStatus() {
 }
 
 function forget(id) {
-  forgetBootstrap(id);
   const entry = tabs.get(id);
   entry?.initialLoad?.stop();
   if (entry) refs.delete(entry.ref);
@@ -148,12 +140,16 @@ function forget(id) {
 }
 
 const removed = browser.tabs?.onRemoved;
+const tabCreated = browser.tabs?.onCreated;
 const activated = browser.tabs?.onActivated;
 const windowFocusChanged = browser.windows?.onFocusChanged;
 const windowCreated = browser.windows?.onCreated;
 const beforeNavigate = browser.webNavigation?.onBeforeNavigate;
 const committed = browser.webNavigation?.onCommitted;
+let observePersonalTabCreation, observePersonalTabLoss, observePersonalNavigation;
+tabCreated?.addListener(tab => observePersonalTabCreation?.(tab));
 removed?.addListener(id => {
+  observePersonalTabLoss?.(id);
   const entry = tabs.get(id);
   if (entry) entry.removed = true;
   forget(id);
@@ -166,19 +162,26 @@ activated?.addListener(({tabId}) => {
 });
 windowFocusChanged?.addListener(id => { lastActivation++; if (id !== -1) positiveWindowFocusEpoch++; });
 windowCreated?.addListener(window => { windowCreationEpoch++; lastCreatedWindow = window?.id; });
-browser.tabs?.onReplaced?.addListener((_new, old) => forget(old));
-browser.tabs?.onDetached?.addListener(forget);
-browser.tabs?.onAttached?.addListener(forget);
+function tabIdentityChanged(id) { observePersonalTabLoss?.(id); forget(id); }
+browser.tabs?.onReplaced?.addListener((replacement, old) => { tabIdentityChanged(old); tabIdentityChanged(replacement); });
+browser.tabs?.onDetached?.addListener(tabIdentityChanged);
+browser.tabs?.onAttached?.addListener(tabIdentityChanged);
 for (const name of ["onBeforeNavigate", "onCommitted", "onHistoryStateUpdated", "onReferenceFragmentUpdated"]) {
-  browser.webNavigation?.[name]?.addListener(({tabId, frameId}) => {
+  browser.webNavigation?.[name]?.addListener(({tabId, frameId, documentId}) => {
     const entry = tabs.get(tabId);
-    if (frameId === 0 && entry) entry.navigation++;
+    if (frameId === 0) {
+      observePersonalNavigation?.(tabId);
+      if (name === "onCommitted" && entry?.personalReadDocument && documentId && documentId !== entry.personalReadDocument) forget(tabId);
+      else if (entry) entry.navigation++;
+    }
   });
 }
 browser.tabs?.onUpdated?.addListener((tabId, changes) => {
-  if (changes.url !== undefined && changes.url !== personalBootstrap?.url) forgetBootstrap(tabId);
   const entry = tabs.get(tabId);
-  if (entry && (changes.url !== undefined || changes.status === "loading")) entry.navigation++;
+  if (changes.url !== undefined || changes.status === "loading") {
+    observePersonalNavigation?.(tabId);
+    if (entry) entry.navigation++;
+  }
 });
 
 const titleOf = tab => typeof tab.title === "string" ? tab.title.slice(0, 500) : "";
@@ -264,6 +267,7 @@ async function pinDocument({ref, expected_url}, expires) {
   const frame = await topDocument(entry.id);
   if (frame?.url && frame.url !== expected) return changed(httpURL(frame.url));
   if (!trustedDocument(frame, expected)) return unavailable;
+  if (entry.personalReadDocument && entry.personalReadDocument !== frame.documentId) return changed();
   if (await originAllowed(expected) !== true) return unavailable;
   if (expired(expires)) return {status: "timeout"};
 
@@ -571,14 +575,9 @@ async function find({url, include_private}, expires) {
   return {status: "ok", tabs: found};
 }
 
-const neutralBootstrap = (window, tab, permitPending = false) => personalBootstrap?.selection === selectionEpoch &&
-  (personalBootstrap.used || permitPending) &&
-  personalBootstrap.window === window.id && personalBootstrap.tab === tab.id &&
-  tab.url === personalBootstrap.url &&
-  (tab.pendingUrl === undefined || tab.pendingUrl === personalBootstrap.url);
-const unavailableTab = (window, permitPending = false) => window.tabs.some(tab => !windowTab(tab, window) ||
-  (!neutralBootstrap(window, tab, permitPending) && (typeof (tab.pendingUrl ?? tab.url) !== "string" || !(tab.pendingUrl ?? tab.url))));
-const windowReady = (window, permitPending = false) => typeof window.focused === "boolean" && !unavailableTab(window, permitPending) &&
+const unavailableTab = window => window.tabs.some(tab => !windowTab(tab, window) ||
+  typeof (tab.pendingUrl ?? tab.url) !== "string" || !(tab.pendingUrl ?? tab.url));
+const windowReady = window => typeof window.focused === "boolean" && !unavailableTab(window) &&
   window.tabs.filter(tab => tab.active === true).length === 1;
 
 async function windowSnapshot(expires) {
@@ -605,17 +604,16 @@ async function open({url, window_ref}, expires) {
   const proof = windowRefs.get(window_ref);
   windowRefs.clear(); // A snapshot authorizes at most one attempt, even on failure.
   windowSnapshotEpoch++;
-  if (!proof || expired(proof.expires) || proof.selection !== selectionEpoch || (!proof.bootstrap && proof.activation !== lastActivation) ||
-      (proof.bootstrap && (!personalBootstrap || tabActivationEpoch !== proof.tabActivation)) ||
-      proof.creation !== windowCreationEpoch || !windowReady(proof.window, proof.bootstrap === true)) return {status: "window_snapshot_unavailable"};
+  if (!proof || expired(proof.expires) || proof.selection !== selectionEpoch || proof.activation !== lastActivation ||
+      proof.creation !== windowCreationEpoch || !windowReady(proof.window)) return {status: "window_snapshot_unavailable"};
   const selection = proof.selection, target = httpURL(url);
   const observedActivation = lastActivation;
   const windows = await inventory();
-  if (!windows || windows.some(window => unavailableTab(window, proof.bootstrap === true))) return {status: "window_snapshot_unavailable"};
+  if (!windows || windows.some(unavailableTab)) return {status: "window_snapshot_unavailable"};
   const window = windows.find(item => item.id === proof.window.id);
-  if (!window || !windowReady(window, proof.bootstrap === true) || (proof.bootstrap ? windows.length !== 1 : window.focused !== proof.window.focused) || window.tabs.length !== proof.window.tabs.length ||
+  if (!window || !windowReady(window) || window.focused !== proof.window.focused || window.tabs.length !== proof.window.tabs.length ||
       window.tabs.some(tab => !proof.window.tabs.some(previous => previous.id === tab.id && previous.active === tab.active &&
-        (proof.bootstrap ? neutralBootstrap(window, tab, true) : previous.url === tab.url && previous.pendingUrl === tab.pendingUrl))) ||
+        previous.url === tab.url && previous.pendingUrl === tab.pendingUrl)) ||
       observedActivation !== lastActivation || proof.creation !== windowCreationEpoch ||
       !removed?.addListener || !activated?.addListener ||
       !windowFocusChanged?.addListener || tabs.size >= 256) {
@@ -644,30 +642,11 @@ async function open({url, window_ref}, expires) {
     if (!description) return {status: "open_unconfirmed"};
     const ownership = crypto.randomUUID();
     const entry = refs.get(description.ref);
-    if (proof.bootstrap && personalBootstrap?.window === window.id) personalBootstrap.used = true;
     entry.ownership = {token: ownership, window: window.id};
     if (initialLoad) { entry.initialLoad = initialLoad; entry.initialURL = target.href; keepLoad = true; }
     return {status: "ok", tab: description, created: true, ownership, ...(keepLoad ? {redirect_tracking: true} : {})};
   } catch (_) { return {status: "open_unconfirmed"}; }
   finally { if (!keepLoad) initialLoad?.stop(); }
-}
-
-async function openPersonalBootstrap(payload, expires) {
-  if (enabledProfile !== defaultProfile || !defaultCapability || !bindingRevision) return {status: "window_snapshot_unavailable"};
-  // The native host consumes the receipt. Safari can renumber windows and tabs after handback.
-  const selection = selectionEpoch, creation = windowCreationEpoch, activation = lastActivation;
-  const windows = await browser.windows.getAll({populate: true});
-  const window = Array.isArray(windows) && windows.length === 1 ? windows[0] : null;
-  const tab = window?.tabs?.length === 1 ? window.tabs[0] : null;
-  const marker = bootstrapURL(payload.window_ref);
-  if (selection !== selectionEpoch || creation !== windowCreationEpoch || activation !== lastActivation ||
-      expired(expires) || !normal(window) || !windowTab(tab, window) || tab.active !== true ||
-      tab.url !== marker || (tab.pendingUrl !== undefined && tab.pendingUrl !== marker)) return {status: "window_snapshot_unavailable"};
-  personalBootstrap = {selection, window: window.id, tab: tab.id, url: marker};
-  windowRefs.clear();
-  windowRefs.set(payload.window_ref, {window, selection, creation, bootstrap: true,
-    tabActivation: tabActivationEpoch, expires});
-  return open(payload, expires);
 }
 
 async function closeOwned({ref, ownership}, expires) {
@@ -725,15 +704,19 @@ async function frontOpen({url}, expires) {
   } catch (_) { return actionUnconfirmed; }
 }
 
-async function frontOpenRestore(expires, authorize, trace) {
-  const personal = enabledProfile === defaultProfile;
-  const personalRef = personal ? `${instance}.${crypto.randomUUID()}` : undefined;
-  const targetURL = personal ? bootstrapURL(personalRef) : browser.runtime.getURL("focus-window.html");
+async function frontOpenRestore(expires, authorize, trace, personalURL, handback) {
+  const personal = personalURL !== undefined;
+  const targetURL = personal ? personalURL : browser.runtime.getURL("focus-window.html");
   const unavailable = {status: "safari_window_unconfirmed"};
   const blocked = reason => ({status: "safari_window_blocked", reason});
   if (!authorize) return blocked("foreground_unverified");
+  if (personal !== (enabledProfile === defaultProfile) || (personal && (!defaultCapability || !bindingRevision))) {
+    return blocked("permissions_unverified");
+  }
   if (!windowCreated?.addListener || !windowFocusChanged?.addListener ||
-      typeof browser.windows?.getAll !== "function" || typeof browser.windows?.create !== "function") {
+      typeof browser.windows?.getAll !== "function" || typeof browser.windows?.create !== "function" ||
+      (personal && (!handback || !tabCreated?.addListener || !removed?.addListener || !activated?.addListener ||
+        !beforeNavigate?.addListener || !committed?.addListener || !browser.webNavigation?.getFrame))) {
     return blocked("window_snapshot_unavailable");
   }
   const selection = selectionEpoch;
@@ -762,45 +745,15 @@ async function frontOpenRestore(expires, authorize, trace) {
   reason = (await snapshotBlock()) ?? stabilityBlock();
   if (reason) return blocked(reason);
   if (expired(authorization.expires)) return blocked("lease_expired");
+  if (personal) return openPersonalTarget(targetURL, expires, creation, selectionBlock, handback, trace);
 
-  // Neither destination is caller-controlled. The Personal handback gets a one-use window proof, never tab ownership.
+  // The named-profile setup probe can open only its fixed, bundled page.
   const loads = [];
   const observe = tab => { if (loads.length < 4) loads.push({id: tab.id, windowId: tab.windowId}); };
   observeFocusPageLoad = observe;
   let stage = "create_rejected";
   try {
     const created = await browser.windows.create({url: targetURL, type: "normal", focused: true, incognito: false});
-    if (personal) {
-      const stopAt = Math.min(expires, Date.now() + 1000);
-      const rejected = (checks = 0) => trace ? {...unavailable, trace_stage: "postcheck_failed", trace_checks: checks} : unavailable;
-      if (!normal(created)) return rejected(8);
-      for (let sample = 0; sample < 7; sample++) {
-        const windows = await browser.windows.getAll({populate: true});
-        const candidate = Array.isArray(windows) && windows.length === 1 ? windows[0] : null;
-        const tab = Array.isArray(candidate?.tabs) && candidate.tabs.length === 1 ? candidate.tabs[0] : null;
-        if (await setupStatus() !== "ok" || selectionBlock()) return rejected(1);
-        if (!Array.isArray(windows) || windows.length > 1 || windowCreationEpoch > creation + 1 ||
-            (windowCreationEpoch === creation + 1 && lastCreatedWindow !== created.id) ||
-            (candidate && (!normal(candidate) || candidate.id !== created.id))) return rejected(128);
-        if (tab && (!regular(tab) || tab.windowId !== created.id ||
-            (tab.url && tab.url !== targetURL) ||
-            (tab.pendingUrl && tab.pendingUrl !== targetURL))) return rejected(4096);
-        const initial = created.tabs?.length === 1 ? created.tabs[0] : null;
-        if (tab && isID(initial?.id) && initial.id !== tab.id) return rejected(512);
-        // Safari may resolve windows.create before onCreated or before the tab is observable.
-        if (windowCreationEpoch === creation + 1 && candidate?.focused === true && tab?.active === true && tab.url === targetURL) {
-          windowRefs.clear();
-          windowSnapshotEpoch++;
-          if (!bindingRevision) return rejected(1);
-          if (selectionBlock() || windowCreationEpoch !== creation + 1) return rejected(1);
-          return {status: "safari_window_candidate", window_ref: personalRef,
-            ...(trace ? {trace_stage: "packaged_candidate", trace_checks: 0} : {})};
-        }
-        if (Date.now() + 150 >= stopAt) break;
-        await new Promise(resolve => setTimeout(resolve, 150));
-      }
-      return rejected(4);
-    }
     const createdAt = performance.now();
     // Only re-read a still-matching candidate whose committed URL has not been reported yet.
     // A known different URL or pending destination is never eligible for another read.
@@ -882,6 +835,95 @@ async function frontOpenRestore(expires, authorize, trace) {
   finally { if (observeFocusPageLoad === observe) observeFocusPageLoad = undefined; }
 }
 
+async function openPersonalTarget(target, expires, creation, selectionBlock, handback, trace) {
+  const uncertain = stage => ({status: "safari_window_unconfirmed", ...(trace ? {trace_stage: stage} : {})});
+  // Capture the first request before dispatch; a changed URL needs positive HTTP redirect evidence.
+  const initialLoad = observeRedirect(target);
+  let keepLoad = false, stage = "create_rejected", createdTab, sawCreation = false, identityLost = false, createdWindow;
+  const lostIDs = new Set();
+  observePersonalTabCreation = tab => {
+    if (sawCreation || !regular(tab)) identityLost = true;
+    else createdTab = tab;
+    sawCreation = true;
+  };
+  observePersonalTabLoss = id => { if (lostIDs.size < 8) lostIDs.add(id); else identityLost = true; };
+  const candidate = async (afterHandback = false) => {
+    const windows = await browser.windows.getAll({populate: true});
+    if (!Array.isArray(windows) || windows.length > 1) return {lost: true};
+    const window = windows[0];
+    if (!window) return {};
+    if (!normal(window) || (!afterHandback && window.id !== createdWindow.id) || !Array.isArray(window.tabs) || window.tabs.length > 1) return {lost: true};
+    return {window, tab: window.tabs[0]};
+  };
+  try {
+    createdWindow = await browser.windows.create({url: target, type: "normal", focused: true, incognito: false});
+    stage = "postcheck_error";
+    if (!normal(createdWindow) || (Array.isArray(createdWindow.tabs) && createdWindow.tabs.length > 1)) return uncertain("postcheck_failed");
+    const returned = createdWindow.tabs?.[0];
+    if (returned && !windowTab(returned, createdWindow)) return uncertain("postcheck_failed");
+    const identifiable = id => !selectionBlock() && !identityLost && !lostIDs.has(id) && !tabs.has(id) &&
+      windowCreationEpoch === creation + 1 && lastCreatedWindow === createdWindow.id &&
+      (!createdTab || (createdTab.id === id && createdTab.windowId === createdWindow.id));
+    const settleUntil = Math.min(expires, Date.now() + 1400);
+    let id = returned?.id, attached = false, proof;
+    for (;;) {
+      if (selectionBlock() || identityLost || windowCreationEpoch > creation + 1 ||
+          (windowCreationEpoch === creation + 1 && lastCreatedWindow !== createdWindow.id)) return uncertain("postcheck_failed");
+      id ??= createdTab?.id;
+      if (isID(id) && !attached) { initialLoad?.attach(id); attached = true; }
+      const {window, tab, lost} = await candidate();
+      if (lost || (tab && (!windowTab(tab, window) || (isID(id) && tab.id !== id)))) return uncertain("postcheck_failed");
+      if (isID(id) && tab?.id === id && tab.active === true && window.focused === true && identifiable(id)) {
+        const activation = tabActivationEpoch;
+        const actual = httpURL(tab.url)?.href;
+        const frame = await topDocument(id);
+        const redirected = initialLoad?.inspect(actual, frame?.documentId);
+        const allowed = actual === target || (redirected?.redirected && redirected.url === actual);
+        if (allowed && trustedDocument(frame, actual) && (tab.pendingUrl === undefined || httpURL(tab.pendingUrl)?.href === actual) &&
+            await setupStatus() === "ok" && identifiable(id) && tabActivationEpoch === activation) {
+          proof = {activation, url: actual, documentId: frame.documentId, redirected: redirected?.redirected === true};
+          break;
+        }
+        if (actual && actual !== target && (!initialLoad || redirected?.failed)) return uncertain("postcheck_failed");
+      }
+      if (Date.now() + 100 >= settleUntil) return uncertain("postcheck_failed");
+      await new Promise(resolve => setTimeout(resolve, 100));
+    }
+
+    // The same Safari-generated top-document UUID corroborates a silent ID renumbering.
+    // A replacement, navigation or extension restart cannot be recovered by URL alone.
+    const navigated = new Set();
+    observePersonalNavigation = tabId => { if (navigated.size < 8) navigated.add(tabId); else identityLost = true; };
+    const approved = await handback();
+    if (approved?.status !== "personal_handback_verified") return uncertain("postcheck_failed");
+    const {window, tab} = await candidate(true);
+    if (!window || !windowTab(tab, window) || tab.active !== true || httpURL(tab.url)?.href !== proof.url ||
+        (tab.pendingUrl !== undefined && httpURL(tab.pendingUrl)?.href !== proof.url)) return uncertain("postcheck_failed");
+    const frame = await topDocument(tab.id);
+    const navigation = initialLoad?.inspect(proof.url, frame?.documentId);
+    const track = navigation?.url === proof.url && navigation.documentId === proof.documentId;
+    if (await setupStatus() !== "ok" || !identifiable(id) || tabs.has(tab.id) || lostIDs.has(tab.id) ||
+        navigated.has(id) || navigated.has(tab.id) || tabActivationEpoch !== proof.activation ||
+        !trustedDocument(frame, proof.url) || frame.documentId !== proof.documentId || (proof.redirected && !track)) {
+      return uncertain("postcheck_failed");
+    }
+    const description = describe(tab, httpURL(proof.url));
+    if (!description) return uncertain("postcheck_failed");
+    const entry = refs.get(description.ref);
+    entry.personalReadDocument = proof.documentId;
+    if (track) { entry.initialLoad = initialLoad; entry.initialURL = target; keepLoad = true; }
+    windowRefs.clear();
+    windowSnapshotEpoch++;
+    // The sole tab is active: do not give it a background cleanup token.
+    return {status: "safari_window_candidate", tab: description, created: true, ...(track ? {redirect_tracking: true} : {}),
+      ...(trace ? {trace_stage: "packaged_candidate", trace_checks: 0} : {})};
+  } catch (_) { return uncertain(stage); }
+  finally {
+    observePersonalTabCreation = observePersonalTabLoss = observePersonalNavigation = undefined;
+    if (!keepLoad) initialLoad?.stop();
+  }
+}
+
 async function qualifyWindow(expires, armID) {
   const arm = qualificationArm;
   const unavailable = {status: "unconfirmed"};
@@ -945,19 +987,20 @@ async function runBackgroundJS(source) {
 }
 
 function uncertainStatus(operation, payload) {
-  if (operation === "front_open_restore") return "safari_window_unconfirmed";
+  if (frontWindowOperations.has(operation)) return "safari_window_unconfirmed";
   if (operation === "qualify_window") return "unconfirmed";
-  if (operation === "open" || operation === "personal_bootstrap_open") return "open_unconfirmed";
+  if (operation === "open") return "open_unconfirmed";
   if (operation === "close") return "cleanup_unconfirmed";
   if (operation === "tab" || operation === "front_open" || operation === "run_background_js" || (operation === "page" && pageWrites.has(payload?.kind))) return "action_unconfirmed";
   return null;
 }
 
-async function execute(request, armID, authorize) {
+async function execute(request, armID, authorize, handback) {
   const {operation, payload, expires} = request;
   if (!validPayload(operation, payload) || !Number.isSafeInteger(expires)) return {status: "invalid_request"};
   if (operation === "qualify_window") return qualifyWindow(expires, armID);
-  if (operation === "front_open_restore") return frontOpenRestore(expires, authorize, request.trace_front_window === true);
+  if (frontWindowOperations.has(operation)) return frontOpenRestore(expires, authorize, request.trace_front_window === true,
+    operation === personalOpenOperation ? httpURL(payload.url).href : undefined, handback);
   if (expired(expires)) return {status: "timeout"};
   const selection = selectionEpoch;
   const status = await setupStatus();
@@ -976,7 +1019,6 @@ async function execute(request, armID, authorize) {
   if (operation === "read") return read(payload, expires);
   if (operation === "close") return closeOwned(payload, expires);
   if (operation === "open") return open(payload, expires);
-  if (operation === "personal_bootstrap_open") return openPersonalBootstrap(payload, expires);
   return find(payload, expires);
 }
 
@@ -995,7 +1037,7 @@ function bound(answer, operation) {
     while (answer.text.length && size() > limit) answer.text = answer.text.slice(0, Math.floor(answer.text.length * 0.75));
     if (answer.text && size() <= limit) return answer;
   }
-  return {v: version, id: answer.id, status: (operation === "open" || operation === "front_open") && answer.created ?
+  return {v: version, id: answer.id, status: (operation === "open" || operation === "front_open" || operation === personalOpenOperation) && answer.created ?
     uncertainStatus(operation) : "response_too_large"};
 }
 
@@ -1007,7 +1049,7 @@ async function poll(profile) {
     return;
   }
   if (profile !== enabledProfile || selection !== selectionEpoch) return;
-  const grant = await routed(profile, "pull", {selectedProfile: profile, frontWindow: 3, setupReady});
+  const grant = await routed(profile, "pull", {selectedProfile: profile, frontWindow: 4, setupReady});
   if (selection !== selectionEpoch) return;
   if (grant?.status === "wrong_profile") { configure(undefined); return; }
   if (!["empty", "claimed"].includes(grant?.status) || typeof grant.revision !== "string" || !uuid.test(grant.revision)) return;
@@ -1024,17 +1066,18 @@ async function poll(profile) {
       (!exact(grant, ["status", "revision", "profile", "instance", "request", "arm"]) || typeof grant.arm !== "string" ||
        grant.arm.length !== 36 || !uuid.test(grant.arm) || request.id.length !== 32 ||
        !exact(request, ["v", "id", "operation", "payload", "expires"]))) return;
-  if (request.operation === "front_open_restore" &&
+  if (frontWindowOperations.has(request.operation) &&
       (!exact(grant, ["status", "revision", "profile", "instance", "request"]) || request.id.length !== 32 ||
        !(exact(request, ["v", "id", "operation", "payload", "expires"]) ||
          (request.trace_front_window === true && exact(request, ["v", "id", "operation", "payload", "expires", "trace_front_window"]))))) return;
   let result;
   try { result = await execute(request, typeof grant.arm === "string" ? grant.arm.toLowerCase() : undefined,
-    () => routed(profile, "check_front_window", {selectedProfile: profile, id: request.id})); }
+    () => routed(profile, "check_front_window", {selectedProfile: profile, id: request.id}),
+    () => routed(profile, "check_personal_handback", {selectedProfile: profile, id: request.id})); }
   catch (_) { result = {status: uncertainStatus(request.operation, request.payload) ?? "browser_error"}; }
   if (claimedSelection !== selectionEpoch && !(request.operation === "qualify_window" && result.status === "qualification_blocked")) {
     result = {status: uncertainStatus(request.operation, request.payload) ?? "disconnected"};
-    if (request.operation === "front_open_restore" && request.trace_front_window === true) result.trace_stage = "selection_changed";
+    if (frontWindowOperations.has(request.operation) && request.trace_front_window === true) result.trace_stage = "selection_changed";
   }
   await routed(profile, "result", {selectedProfile: profile, id: request.id,
     answer: bound({v: version, id: request.id, ...result}, request.operation)});
@@ -1053,7 +1096,7 @@ function schedule(delay = liveImage() ? imagePollInterval : interval) {
 
 function resetSelection() {
   for (const entry of tabs.values()) entry.initialLoad?.stop();
-  selectionEpoch++; windowSnapshotEpoch++; readPinQualified = false; bufferedImage = undefined; qualificationArm = undefined; personalBootstrap = undefined; refs.clear(); tabs.clear(); windowRefs.clear();
+  selectionEpoch++; windowSnapshotEpoch++; readPinQualified = false; bufferedImage = undefined; qualificationArm = undefined; refs.clear(); tabs.clear(); windowRefs.clear();
 }
 
 function configure(profile) {

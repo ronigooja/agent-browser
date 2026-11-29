@@ -51,7 +51,7 @@ class Fake:
             return {"status": "ok", "tabs": self.tabs}
         if operation == "window_snapshot":
             return self.window_snapshot
-        if operation in ("open", "personal_bootstrap_open"):
+        if operation == "open":
             if self.opened["status"] == "ok":
                 self.tabs = [self.opened["tab"]]
             return self.opened
@@ -69,7 +69,7 @@ class Fake:
             return {"status": "qualification_blocked", "reason": getattr(self, "diagnostic_reason", "accessibility_query_failed")}
         if operation == "front_open_restore":
             return getattr(self, "front_restore_reply", {"status": "safari_window_candidate", "focus": "restored", "ref": "private"})
-        if operation == "personal_open_restore":
+        if operation == "personal_open_target_restore":
             return self.personal_restore_reply
         raise AssertionError(operation)
 
@@ -180,7 +180,6 @@ class ServerTest(unittest.TestCase):
 
     def test_background_refuses_when_no_eligible_window_is_selected(self):
         cases = (
-            ("safari", snapshot(can_create_window=True), "no_regular_window"),
             ("chrome", snapshot(), "no_regular_window"),
             ("safari", snapshot(window("a"), window("b"), last_focused_ref="a"), "no_unique_focused_window"),
             ("chrome", snapshot(window("a"), window("b"), can_create_window=True), "no_unique_focused_window"),
@@ -199,13 +198,6 @@ class ServerTest(unittest.TestCase):
                 output = self.read(browser)
                 self.assertEqual(output["status"], status)
                 self.assertIn("No foreground fallback was attempted", output["message"])
-                if browser == "safari" and status == "no_regular_window":
-                    self.assertIn("ask whether they authorize", output["message"])
-                    self.assertIn("return focus to the original app", output["message"])
-                    self.assertIn("explicitly approve", output["message"])
-                    self.assertIn("allow_safari_window_restore=true", output["message"])
-                else:
-                    self.assertNotIn("allow_safari_window_restore", output["message"])
                 self.assertNotIn("cleanup_token", output)
                 self.assertEqual([operation for operation, _, _ in backend.calls], ["status", "find", "window_snapshot"])
 
@@ -222,32 +214,32 @@ class ServerTest(unittest.TestCase):
                 self.assertEqual(self.chrome.calls[-1][0], "window_snapshot")
 
     def test_safari_public_read_restores_once_and_opens_only_in_verified_personal_window(self):
-        for focus, ref in (("restored", "personal-bootstrap"), ("already_safari", "p" * 128)):
+        for focus in ("restored", "already_safari", "unchanged"):
             with self.subTest(focus=focus):
                 self.safari.calls.clear()
                 self.safari.created()
                 self.safari.window_snapshot = snapshot()
-                self.safari.personal_restore_reply = {"status": "safari_window_candidate", "personal_verified": True,
-                                                      "focus": focus, "window_ref": ref}
-                output = self.read("safari", allow_safari_window_restore=True)
+                self.safari.personal_restore_reply = dict(self.safari.opened, personal_verified=True, focus=focus)
+                del self.safari.personal_restore_reply["ownership"]
+                output = self.read("safari")
                 self.assertEqual((output["status"], output["tab_disposition"]), ("ok", "created"))
-                self.assertIn("cleanup_token", output)
+                self.assertNotIn("cleanup_token", output)
                 self.assertEqual([(op, data) for op, data, _ in self.safari.calls], [
                     ("status", {}), ("find", {"url": URL}), ("window_snapshot", {}),
-                     ("personal_open_restore", {}), ("personal_bootstrap_open", {"url": URL, "window_ref": ref}),
+                    ("personal_open_target_restore", {"url": URL}),
                     ("read", {"ref": tab()["ref"], "expected_url": URL}),
                 ])
 
     def test_safari_public_read_stops_on_unverified_or_blocked_personal_restore(self):
-        candidate = {"status": "safari_window_candidate", "personal_verified": True,
-                     "focus": "restored", "window_ref": "personal-bootstrap"}
+        candidate = {"status": "ok", "created": True, "personal_verified": True,
+                     "focus": "restored", "tab": tab()}
         unconfirmed = (
             {"status": "safari_window_unconfirmed"}, {"status": "timeout"},
             {"status": "safari_window_candidate", "focus": "restored", "verification_required": True},
             dict(candidate, personal_verified=False), dict(candidate, personal_verified=1),
             dict(candidate, focus="user_changed"), dict(candidate, focus="unconfirmed"),
-            {k: v for k, v in candidate.items() if k != "window_ref"},
-            dict(candidate, window_ref=""), dict(candidate, window_ref="p" * 129), dict(candidate, window_ref=42),
+            {k: v for k, v in candidate.items() if k != "tab"},
+            dict(candidate, tab={}), dict(candidate, tab=dict(tab(), private=True)), dict(candidate, created=1),
         )
         self.safari.created()
         self.safari.window_snapshot = snapshot()
@@ -257,7 +249,7 @@ class ServerTest(unittest.TestCase):
             with self.subTest(reply=reply):
                 self.safari.calls.clear()
                 self.safari.personal_restore_reply = reply
-                output = self.read("safari", allow_safari_window_restore=True)
+                output = self.read("safari")
                 self.assertEqual(output["status"], status)
                 if status == "safari_window_unconfirmed":
                     self.assertIn("may have opened", output["message"])
@@ -266,48 +258,43 @@ class ServerTest(unittest.TestCase):
                 self.assertNotIn("cleanup_token", output)
                 self.assertNotIn("resume_token", output)
                 self.assertEqual([(op, data) for op, data, _ in self.safari.calls], [
-                    ("status", {}), ("find", {"url": URL}), ("window_snapshot", {}), ("personal_open_restore", {}),
+                    ("status", {}), ("find", {"url": URL}), ("window_snapshot", {}), ("personal_open_target_restore", {"url": URL}),
                 ])
 
-    def test_safari_public_read_does_not_retry_if_bound_background_open_fails(self):
+    def test_safari_public_read_does_not_retry_and_preserves_native_block_reason(self):
         self.safari.created()
         self.safari.window_snapshot = snapshot()
-        self.safari.personal_restore_reply = {"status": "safari_window_candidate", "personal_verified": True,
-                                              "focus": "restored", "window_ref": "personal-bootstrap"}
-        self.safari.opened = {"status": "no_regular_window"}
-        output = self.read("safari", allow_safari_window_restore=True)
-        self.assertEqual(output["status"], "no_regular_window")
-        self.assertNotIn("allow_safari_window_restore", output["message"])
+        self.safari.personal_restore_reply = {"status": "safari_window_blocked", "reason": "foreground_unverified"}
+        output = self.read("safari")
+        self.assertEqual((output["status"], output["reason"]), ("safari_window_blocked", "foreground_unverified"))
         self.assertNotIn("cleanup_token", output)
-        self.assertEqual([op for op, _, _ in self.safari.calls], ["status", "find", "window_snapshot", "personal_open_restore", "personal_bootstrap_open"])
+        self.assertEqual([op for op, _, _ in self.safari.calls], ["status", "find", "window_snapshot", "personal_open_target_restore"])
 
-    def test_safari_personal_restore_opt_in_is_not_used_outside_a_new_windowless_safari_public_read(self):
+    def test_safari_personal_restore_is_not_used_outside_a_new_windowless_safari_public_read(self):
         self.safari.tabs = self.chrome.tabs = []
         self.safari.window_snapshot = self.chrome.window_snapshot = snapshot()
-        self.assertEqual(self.read("safari", allow_safari_window_restore=False)["status"], "no_regular_window")
         for mode in ("existing_tab", "session_tab"):
-            self.assertEqual(self.read("safari", mode=mode, allow_safari_window_restore=True)["status"], "open_tab_required")
-        self.assertEqual(self.read("chrome", allow_safari_window_restore=True)["status"], "no_regular_window")
+            self.assertEqual(self.read("safari", mode=mode)["status"], "open_tab_required")
+        self.assertEqual(self.read("chrome")["status"], "no_regular_window")
         self.safari.window_snapshot = snapshot(window("a"), window("b"))
-        self.assertEqual(self.read("safari", allow_safari_window_restore=True)["status"], "no_unique_focused_window")
+        self.assertEqual(self.read("safari")["status"], "no_unique_focused_window")
         self.safari.tabs = [tab()]
-        self.assertEqual(self.read("safari", allow_safari_window_restore=True)["status"], "ok")
+        self.assertEqual(self.read("safari")["status"], "ok")
         self.safari.created()
         self.safari.window_snapshot = snapshot(window())
         self.safari.pages = [{"status": "verification_required"}]
-        opened = self.read("safari", allow_safari_window_restore=True)
+        opened = self.read("safari")
         self.safari.tabs = []
         self.safari.window_snapshot = snapshot()
-        output = self.read("safari", resume_token=opened["resume_token"], allow_safari_window_restore=True)
+        output = self.read("safari", resume_token=opened["resume_token"])
         self.assertEqual(output["mismatch_reason"], "tab_not_found")
-        self.assertNotIn("personal_open_restore", [op for backend in (self.safari, self.chrome) for op, _, _ in backend.calls])
+        self.assertNotIn("personal_open_target_restore", [op for backend in (self.safari, self.chrome) for op, _, _ in backend.calls])
 
-    def test_safari_personal_restore_rejects_non_boolean_opt_in(self):
-        for value in (1, "true", None):
-            response = self.server.dispatch({"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {
-                "name": "read_page", "arguments": {"url": URL, "browser": "safari", "allow_safari_window_restore": value},
-            }})
-            self.assertEqual(response["error"]["code"], -32602)
+    def test_safari_personal_restore_rejects_removed_opt_in(self):
+        response = self.server.dispatch({"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {
+            "name": "read_page", "arguments": {"url": URL, "browser": "safari", "allow_safari_window_restore": True},
+        }})
+        self.assertEqual(response["error"]["code"], -32602)
         self.assertEqual(self.safari.calls, [])
 
     def test_background_open_does_not_retry_stale_target(self):
@@ -714,12 +701,10 @@ class ServerTest(unittest.TestCase):
         self.assertEqual({tool["name"] for tool in replies[-1]["result"]["tools"]},
                          {"read_page", "cleanup_tab", "setup_extension", "browser_tabs", "browser_page", "capture_tab", "run_background_js"})
         read_schema = next(tool["inputSchema"] for tool in replies[-1]["result"]["tools"] if tool["name"] == "read_page")
-        flag = read_schema["properties"]["allow_safari_window_restore"]
-        self.assertEqual(flag["type"], "boolean")
-        self.assertIs(flag["default"], False)
-        self.assertNotIn("allow_safari_window_restore", read_schema["required"])
+        self.assertNotIn("allow_safari_window_restore", read_schema["properties"])
 
         instructions = replies[3]["result"]["instructions"]
+        self.assertIn("No separate permission prompt is needed for this read", instructions)
         self.assertIn("including X and other social sites", instructions)
         self.assertIn("Choosing a browser or profile, or already being signed in, is not a request", instructions)
         self.assertIn("Once connected, continue automatically on the same requested URL in public_background", instructions)

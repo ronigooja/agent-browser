@@ -62,7 +62,7 @@ final class SafariWebExtensionHandler: NSObject, NSExtensionRequestHandling {
     }
 
     private func exchange(_ phase: String, message: [String: Any], sender: IPC.Binding, capability: UUID?) throws -> [String: Any] {
-        guard ["pull", "result", "arm_qualification", "check_front_window"].contains(phase) else { throw IPCError("invalid_request") }
+        guard ["pull", "result", "arm_qualification", "check_front_window", "check_personal_handback"].contains(phase) else { throw IPCError("invalid_request") }
         guard let selected = (message["selectedProfile"] as? String).flatMap(UUID.init(uuidString:)),
               selected == sender.profile else { throw IPCError("wrong_profile") }
         let (selectionLock, _, selection) = try IPC.lockedSelection()
@@ -70,11 +70,15 @@ final class SafariWebExtensionHandler: NSObject, NSExtensionRequestHandling {
         guard selection.allows(sender.profile, defaultCapability: capability), let revision = selection.revision else { throw IPCError("wrong_profile") }
         if sender.profile == IPC.defaultProfile && phase == "arm_qualification" { throw IPCError("invalid_request") }
         let root = try IPC.root(sender.profile)
-        if phase == "check_front_window" {
+        if phase == "check_front_window" || phase == "check_personal_handback" {
             // The Personal route's two additional fields have already been authenticated by Selection.allows.
             var keys: Set<String> = ["v", "phase", "instance", "selectedProfile", "id"]
             if sender.profile == IPC.defaultProfile { keys.formUnion(["defaultContext", "defaultCapability"]) }
             guard Set(message.keys) == keys, let id = IPC.id(message["id"]) else { throw IPCError("invalid_request") }
+            if phase == "check_personal_handback" {
+                guard sender.profile == IPC.defaultProfile else { throw IPCError("wrong_profile") }
+                return try checkPersonalHandback(id, root: root, sender: sender)
+            }
             return try checkFrontWindow(id, root: root, sender: sender)
         }
         return try IPC.access(root) { state, update in
@@ -127,6 +131,9 @@ final class SafariWebExtensionHandler: NSObject, NSExtensionRequestHandling {
                 guard !attempted || (lease.frontGate == .authorized && (!personal || lease.personalGrantReleased == true)) else {
                     throw IPCError("result_rejected")
                 }
+                if personal && clean["status"] as? String == "safari_window_candidate" && lease.personalHandback != .verified {
+                    throw IPCError("result_rejected")
+                }
                 if traced && attempted {
                     clean.merge(IPC.frontWindowTrace(answer)) { original, _ in original }
                 }
@@ -167,6 +174,30 @@ final class SafariWebExtensionHandler: NSObject, NSExtensionRequestHandling {
                     return expiry
                 }
                 if let dispatchExpiry { return ["status": "front_window_authorized", "expires": dispatchExpiry] }
+            } catch let error as IPCError where error.status == "busy" { /* Host is checking. */ }
+            Thread.sleep(forTimeInterval: 0.01)
+        } while ProcessInfo.processInfo.systemUptime < deadline
+        throw IPCError("result_rejected")
+    }
+
+    private func checkPersonalHandback(_ id: String, root: URL, sender: IPC.Binding) throws -> [String: Any] {
+        try IPC.access(root) { state, update in
+            guard var lease = state.lease, lease.personalHandback == nil, state.presence?.sender == sender,
+                  lease.acceptsPersonalHandback(sender, id: id, now: IPC.now),
+                  (try IPC.object(lease.request))["operation"] as? String == IPC.personalOpenOperation else { throw IPCError("result_rejected") }
+            lease.personalHandback = .requested
+            state.lease = lease
+            update = true
+        }
+        let deadline = ProcessInfo.processInfo.systemUptime + 0.5
+        repeat {
+            do {
+                let verified = try IPC.access(root) { state, _ in
+                    guard let lease = state.lease, state.presence?.sender == sender,
+                          lease.acceptsPersonalHandback(sender, id: id, now: IPC.now) else { throw IPCError("result_rejected") }
+                    return lease.personalHandback == .verified
+                }
+                if verified { return ["status": "personal_handback_verified"] }
             } catch let error as IPCError where error.status == "busy" { /* Host is checking. */ }
             Thread.sleep(forTimeInterval: 0.01)
         } while ProcessInfo.processInfo.systemUptime < deadline
