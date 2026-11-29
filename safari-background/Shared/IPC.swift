@@ -92,10 +92,8 @@ enum IPC {
             let status = answer["status"] as? String
             if status == "safari_window_candidate" {
                 if let instance = personalInstance {
-                    if Set(answer.keys) == ["v", "id", "status", "window_ref", "window_id", "tab_id"],
-                       let ref = answer["window_ref"] as? String, personalWindowRef(ref, instance: instance),
-                       let window = integer(answer["window_id"]), (0...9_007_199_254_740_991).contains(window),
-                       let tab = integer(answer["tab_id"]), (0...9_007_199_254_740_991).contains(tab) { return answer }
+                    if Set(answer.keys) == ["v", "id", "status", "window_ref"],
+                       let ref = answer["window_ref"] as? String, personalWindowRef(ref, instance: instance) { return answer }
                 } else if Set(answer.keys) == ["v", "id", "status"] { return answer }
             }
             if Set(answer.keys) == ["v", "id", "status", "reason"], status == "safari_window_blocked",
@@ -188,8 +186,6 @@ enum IPC {
             let revision: UUID
             let expires: Int64
             let foregroundPID: Int32
-            let windowID: Int64?
-            let tabID: Int64?
         }
         var presence: Presence? = nil
         var lease: Lease? = nil

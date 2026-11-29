@@ -17,7 +17,7 @@ const viewportCrop = {x: 0, y: 0, width: 800, height: 600, viewport_width: 800, 
 async function harness({windows = [], grant = true, privateAccess = false, ignoreDocumentTarget = false,
   getAll, nativeMessage, checkPrivate, pageResult, captureImage, operationChangedDocument = false,
   captureEvent, redirect, createdRedirect, qualificationEvent, qualificationThrows = false, checkGrant, focusPageSignal = "valid", initiallySelected = true,
-  personal = false, hideBootstrapURL = false, delayedWindowCreated = false} = {}) {
+  personal = false, delayedWindowCreated = false} = {}) {
   let scripts = 0, creates = 0, closes = 0, focuses = 0, captures = 0;
   const windowCreates = [];
   let frameId = documentId;
@@ -110,7 +110,7 @@ async function harness({windows = [], grant = true, privateAccess = false, ignor
         windowCreates.push(properties);
         if (qualificationThrows) throw Error("reply lost");
         const created = {id: 10, type: "normal", incognito: false, focused: properties.focused,
-           tabs: [{...existing, windowId: 10, url: qualificationEvent === "redirect" ? `${url}different` : hideBootstrapURL ? undefined : properties.url,
+           tabs: [{...existing, windowId: 10, url: qualificationEvent === "redirect" ? `${url}different` : properties.url,
             ...(qualificationEvent === "inactive" ? {active: false} : {}),
             ...(qualificationEvent === "pending" ? {pendingUrl: url} : {})}]};
         windows = [created];
@@ -158,6 +158,8 @@ async function harness({windows = [], grant = true, privateAccess = false, ignor
         async () => ({status: "front_window_authorized", expires: now + 250}));
     },
     resetBootstrapMemory: () => vm.runInContext("personalBootstrap = undefined; windowRefs.clear()", context),
+    renumberWindows: () => { windows = windows.map(w => ({...w, id: w.id + 50,
+      tabs: w.tabs.map(t => ({...t, id: t.id + 50, windowId: w.id + 50}))})); },
     poll: () => vm.runInContext("poll(enabledProfile)", context),
     closeWindows: () => { windows = []; },
     fireFocus: id => onFocusChanged.fire(id),
@@ -569,14 +571,15 @@ test("a matching guarded document can be read", async () => {
 });
 
 test("Personal creates a neutral window and opens only with its one-use proof after handback", async () => {
-  const b = await harness({personal: true, hideBootstrapURL: true, delayedWindowCreated: true});
+  const b = await harness({personal: true, delayedWindowCreated: true});
   const candidate = await b.restore();
   assert.equal(candidate.status, "safari_window_candidate");
-  assert.equal(b.windowCreates[0].url, "about:blank");
+  assert.equal(b.windowCreates[0].url, `safari-extension://test/focus-window.html#${candidate.window_ref}`);
   b.fireFocus(-1);
   b.resetBootstrapMemory();
-  const payload = {url, window_ref: candidate.window_ref, window_id: candidate.window_id, tab_id: candidate.tab_id};
-  assert.equal((await b.call("personal_bootstrap_open", {...payload, tab_id: candidate.tab_id + 1})).status, "window_snapshot_unavailable");
+  b.renumberWindows();
+  const payload = {url, window_ref: candidate.window_ref};
+  assert.equal((await b.call("personal_bootstrap_open", {...payload, window_ref: `${b.instance}.${randomUUID()}`})).status, "window_snapshot_unavailable");
   assert.equal((await b.call("personal_bootstrap_open", payload)).status, "ok");
   assert.equal(b.counters().creates, 1);
 });
