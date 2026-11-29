@@ -526,21 +526,25 @@ async function captureChunk({image_ref, offset}) {
 async function read(data, expires) {
   const {selector, wait_for_selector, include_links} = data;
   let redirected = false, entry;
+  const redirectChanged = (reason, url) => ({...changed(url), redirect_reason: reason});
   if (data.follow_redirects) {
     entry = refs.get(data.ref);
-    if (!entry?.initialLoad || entry.initialURL !== httpURL(data.expected_url).href) return changed();
+    if (!entry?.initialLoad || entry.initialURL !== httpURL(data.expected_url).href) return redirectChanged("tracking_anchor_unavailable");
     const current = await currentTab(entry);
-    if (!current) return changed();
+    if (!current) return redirectChanged("tracked_tab_unavailable");
     const frame = await topDocument(entry.id);
     const evidence = entry.initialLoad.inspect(httpURL(current.url)?.href, frame?.documentId);
-    if (evidence.pending) return {status: "page_loading"};
-    if (evidence.failed) return changed(observed(current));
+    if (evidence.pending) return {status: "page_loading", redirect_reason: evidence.reason};
+    if (evidence.failed) return redirectChanged(evidence.reason, observed(current));
     data = {...data, expected_url: evidence.url};
     redirected = evidence.redirected;
   }
   const pin = await pinDocument(data, expires);
   if (pin.status) return redirected && pin.status === "page_loading" ? {status: "page_loading"} : pin;
-  if (entry && entry.initialLoad.inspect(httpURL(pin.tab.url)?.href, pin.frame.documentId).url !== pin.expected) return changed();
+  if (entry) {
+    const evidence = entry.initialLoad.inspect(httpURL(pin.tab.url)?.href, pin.frame.documentId);
+    if (evidence.url !== pin.expected) return redirectChanged(evidence.reason ?? "pinned_destination_mismatch");
+  }
   const {script, frame, expected} = pin;
   const results = await script(frame.documentId, readPage, [{expectedURL: expected,
     ...(selector !== undefined ? {selector} : {}), ...(wait_for_selector !== undefined ? {waitForSelector: wait_for_selector} : {}),
@@ -550,7 +554,10 @@ async function read(data, expires) {
   const result = pinnedResult(results, frame);
   if (!result) return {status: "read_unavailable", final_url: expected};
   if (!readStatuses.has(result?.status) || (result.status === "ok" && result.final_url !== expected)) return changed();
-  if (entry && entry.initialLoad.inspect(httpURL(post.tab.url)?.href, frame.documentId).url !== expected) return changed();
+  if (entry) {
+    const evidence = entry.initialLoad.inspect(httpURL(post.tab.url)?.href, frame.documentId);
+    if (evidence.url !== expected) return redirectChanged(evidence.reason ?? "pinned_destination_mismatch");
+  }
   return {...result, final_url: expected, ...(redirected ? {redirected: true} : {})};
 }
 

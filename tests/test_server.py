@@ -754,14 +754,26 @@ class ServerTest(unittest.TestCase):
                 self.safari.created(url=final)
                 if tracking:
                     self.safari.opened["redirect_tracking"] = True
-                self.safari.pages = [{"status": "target_changed", "final_url": final}]
+                self.safari.pages = [{"status": "target_changed", "final_url": final,
+                                      "redirect_reason": "request_identity_mismatch"}]
                 output = self.read("safari")
                 self.assertEqual(output["status"], "target_changed")
                 self.assertEqual(output["mismatch_reason"], "origin_changed")
                 self.assertEqual(output["redirect_evidence"], "unverified" if tracking else "tracking_unavailable")
+                self.assertEqual(output.get("redirect_reason"), "request_identity_mismatch" if tracking else None)
                 self.assertEqual(output["observed_url"], "https://destination.test/new?REDACTED#REDACTED")
                 self.assertNotIn("text", output)
                 self.assertEqual(bool(self.safari.pages), not tracking)
+
+    def test_safari_redirect_diagnostics_are_allowlisted_at_the_loading_deadline(self):
+        for reason in ("completion_pending", "https://example.test/?private"):
+            with self.subTest(reason=reason):
+                self.safari.created()
+                self.safari.opened["redirect_tracking"] = True
+                self.safari.pages = [{"status": "page_loading", "redirect_reason": reason}] * 40
+                output = self.read("safari")
+                self.assertEqual(output["status"], "page_loading")
+                self.assertEqual(output.get("redirect_reason"), reason if reason == "completion_pending" else None)
 
     def test_chrome_setup_adapter_stages_without_launching_and_does_not_pollute_stdout(self):
         class Bridge:

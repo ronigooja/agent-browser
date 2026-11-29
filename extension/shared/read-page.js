@@ -339,57 +339,59 @@ function createRedirectObserver(api, parseURL) {
   return original => {
     if (attempts.size >= 8) return null;
     const source = networkURL(original);
-    let destination = source, request, commit, completionDocument, completed = false, hops = 0, failed = false, id;
+    let destination = source, request, commit, completionDocument, completed = false, hops = 0, failure, id;
     const pending = [];
     const stop = () => { attempts.delete(attempt); clearTimeout(timer); pending.length = 0; };
     function apply(kind, event) {
       const url = networkURL(event.url);
       if (kind === "commit") {
-        if (commit || !url || typeof event.documentId !== "string" || event.transitionQualifiers?.includes("client_redirect")) failed = true;
+        if (commit || !url || typeof event.documentId !== "string" || event.transitionQualifiers?.includes("client_redirect")) failure = "commit_rejected";
         else commit = {url, href: parseURL(event.url).href, documentId: event.documentId};
       } else if (kind === "start") {
         if (typeof event.requestId !== "string" || !event.requestId || !url || completed ||
-            (request === undefined ? url !== source || !!commit : event.requestId !== request || (url !== destination && url !== source))) failed = true;
+            (request === undefined ? url !== source || !!commit : event.requestId !== request || (url !== destination && url !== source))) failure = "request_start_rejected";
         else request = event.requestId;
       } else if (!request || event.requestId !== request || completed) {
-        failed = true;
+        failure = !request ? "request_start_missing" : completed ? "event_after_completion" : "request_identity_mismatch";
       } else if (kind === "redirect") {
         const target = networkURL(event.redirectUrl);
         // WebKit reports the original request URL; Chromium reports the current hop.
-        if (commit || !statuses.has(event.statusCode) || (url !== destination && url !== source) || !target || ++hops > 16) failed = true;
+        if (commit || !statuses.has(event.statusCode) || (url !== destination && url !== source) || !target || ++hops > 16) failure = "redirect_event_rejected";
         else destination = target;
       } else if (kind === "done") {
-        if (url !== destination && url !== source) failed = true;
-        else if (event.documentId && commit && event.documentId !== commit.documentId) failed = true;
+        if (url !== destination && url !== source) failure = "completion_url_mismatch";
+        else if (event.documentId && commit && event.documentId !== commit.documentId) failure = "completion_document_mismatch";
         else { completed = true; completionDocument = event.documentId; }
-      } else failed = true;
+      } else failure = "request_error";
     }
     const attempt = {
       event(kind, event) {
-        if (failed) return;
+        if (failure) return;
         if (id !== undefined) { if (event.tabId === id) apply(kind, event); }
         else if (pending.length < 64) pending.push([kind, event]);
-        else failed = true;
-        if (failed) stop();
+        else failure = "event_buffer_exhausted";
+        if (failure) stop();
       },
       attach(tabId) {
         id = tabId;
-        for (const [kind, event] of pending) if (!failed && event.tabId === id) apply(kind, event);
+        for (const [kind, event] of pending) if (!failure && event.tabId === id) apply(kind, event);
         pending.length = 0;
-        if (failed) stop();
+        if (failure) stop();
       },
       inspect(tabURL, documentId) {
-        if (failed) return {failed: true};
-        if (!commit || (hops && !completed) || !tabURL || !documentId) return {pending: true};
-        if (commit.url !== destination || commit.href !== tabURL || commit.documentId !== documentId ||
-            (completionDocument && completionDocument !== documentId) || (!hops && commit.href !== original)) {
-          return {failed: true};
-        }
+        if (failure) return {failed: true, reason: failure};
+        if (!commit || (hops && !completed) || !tabURL || !documentId) return {pending: true,
+          reason: !commit ? "commit_pending" : hops && !completed ? "completion_pending" : "tab_document_pending"};
+        if (commit.url !== destination || (!hops && commit.href !== original)) return {failed: true,
+          reason: hops ? "redirect_destination_mismatch" : "redirect_not_observed"};
+        if (commit.href !== tabURL) return {failed: true, reason: "tab_url_mismatch"};
+        if (commit.documentId !== documentId) return {failed: true, reason: "committed_document_mismatch"};
+        if (completionDocument && completionDocument !== documentId) return {failed: true, reason: "completion_document_mismatch"};
         return {url: commit.href, redirected: hops > 0, documentId: commit.documentId};
       },
       stop,
     };
-    const timer = setTimeout(() => { failed = true; stop(); }, 650000);
+    const timer = setTimeout(() => { failure = "tracking_expired"; stop(); }, 650000);
     attempts.add(attempt);
     return attempt;
   };

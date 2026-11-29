@@ -28,11 +28,11 @@ test("correlates chained 301/302 events in a newly created tab, even before the 
     emit.redirect({url: webkit ? source : intermediate, statusCode: 302, redirectUrl: final});
     attempt.attach(7);
     emit.commit({url: final, documentId: "initial"});
-    assert.deepEqual(attempt.inspect(final, "initial"), {pending: true});
+    assert.deepEqual(attempt.inspect(final, "initial"), {pending: true, reason: "completion_pending"});
     emit.done({url: webkit ? source : final});
     assert.deepEqual(attempt.inspect(final, "initial"), {url: final, redirected: true, documentId: "initial"});
     emit.start({url: final, requestId: "manual"});
-    assert.deepEqual(attempt.inspect(final, "initial"), {failed: true});
+    assert.deepEqual(attempt.inspect(final, "initial"), {failed: true, reason: "request_start_rejected"});
   }
 });
 
@@ -45,6 +45,19 @@ test("wrong tab, client redirect, or a different document does not prove HTTP re
     emit.redirect({tabId: scenario === "wrong-tab" ? 8 : 7, statusCode: 302, redirectUrl: final});
     emit.done({url: final});
     emit.commit({url: final, documentId: "initial", transitionQualifiers: scenario === "client" ? ["client_redirect"] : []});
-    assert.deepEqual(attempt.inspect(final, scenario === "document" ? "replacement" : "initial"), {failed: true});
+    const reason = {"wrong-tab": "completion_url_mismatch", client: "commit_rejected", document: "committed_document_mismatch"}[scenario];
+    assert.deepEqual(attempt.inspect(final, scenario === "document" ? "replacement" : "initial"), {failed: true, reason});
   }
+});
+
+test("distinguishes missing request start from missing redirect evidence", t => {
+  const missingStart = observer(), missingRedirect = observer();
+  t.after(() => { missingStart.attempt.stop(); missingRedirect.attempt.stop(); });
+  missingStart.attempt.attach(7);
+  missingStart.emit.redirect({statusCode: 302, redirectUrl: final});
+  assert.deepEqual(missingStart.attempt.inspect(final, "initial"), {failed: true, reason: "request_start_missing"});
+  missingRedirect.attempt.attach(7);
+  missingRedirect.emit.start({});
+  missingRedirect.emit.commit({url: final, documentId: "initial"});
+  assert.deepEqual(missingRedirect.attempt.inspect(final, "initial"), {failed: true, reason: "redirect_not_observed"});
 });

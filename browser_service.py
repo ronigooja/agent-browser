@@ -42,6 +42,13 @@ CHROME_READ_GUARDS = frozenset(("initial_navigation_unavailable", "initial_navig
                                 "document_identity_changed", "tab_state_changed", "injection_document_unverified",
                                 "injected_url_changed", "injection_result_unverified"))
 CHROME_NAVIGATION_EVENTS = ("onBeforeNavigate", "onCommitted", "onHistoryStateUpdated", "onReferenceFragmentUpdated")
+SAFARI_REDIRECT_REASONS = frozenset((
+    "commit_rejected", "request_start_rejected", "request_start_missing", "event_after_completion",
+    "request_identity_mismatch", "redirect_event_rejected", "completion_url_mismatch", "completion_document_mismatch",
+    "request_error", "event_buffer_exhausted", "commit_pending", "completion_pending", "tab_document_pending",
+    "redirect_destination_mismatch", "redirect_not_observed", "tab_url_mismatch", "committed_document_mismatch",
+    "tracking_expired", "tracking_anchor_unavailable", "tracked_tab_unavailable", "pinned_destination_mismatch",
+))
 PAGE_MESSAGES = {
     "login_required": "Complete sign-in in the browser yourself. Then open the intended page and use session_tab.",
     "verification_required": "Complete human verification in the browser yourself, then retry the same read.",
@@ -83,10 +90,17 @@ def mismatch(browser, reason, observed=None, **diagnostics):
     return result("target_changed", browser, "The target tab or document URL did not match. No page content was returned.", **fields)
 
 
+def safari_redirect_diagnostics(browser, page, redirect_tracking):
+    if browser != "safari" or not redirect_tracking:
+        return {}
+    reason = page.get("redirect_reason")
+    return {"redirect_reason": reason} if isinstance(reason, str) and reason in SAFARI_REDIRECT_REASONS else {}
+
+
 def read_mismatch(browser, page, reason, observed, expected, *, redirect_tracking=False):
     if browser != "chrome":
         diagnostics = {"redirect_evidence": "unverified"} if redirect_tracking else {}
-        return mismatch(browser, reason, observed, **diagnostics)
+        return mismatch(browser, reason, observed, **diagnostics, **safari_redirect_diagnostics(browser, page, redirect_tracking))
     guard = page.get("read_guard")
     diagnostics = {"read_guard": guard} if isinstance(guard, str) and guard in CHROME_READ_GUARDS else {}
     events = page.get("navigation_events")
@@ -505,11 +519,11 @@ class BrowserService:
                     return latest
                 if status == "target_changed":
                     return read_mismatch(browser, page, "document_url_changed", observed, payload["expected_url"])
-                return result(status, browser, PAGE_MESSAGES[status])
+                return result(status, browser, PAGE_MESSAGES[status], **safari_redirect_diagnostics(browser, page, redirect_tracking))
             self.sleep(min(interval, remaining))
             if self.clock() >= deadline:
                 if latest is not None and status == "ok":
                     return latest
                 if status == "target_changed":
                     return read_mismatch(browser, page, "document_url_changed", observed, payload["expected_url"])
-                return result(status, browser, PAGE_MESSAGES[status])
+                return result(status, browser, PAGE_MESSAGES[status], **safari_redirect_diagnostics(browser, page, redirect_tracking))
