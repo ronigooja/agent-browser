@@ -143,6 +143,7 @@ function production(initialTabs = [{ id: 1, url: "https://other.test/" }]) {
     webNavigation: {
       getFrame: async options => { assert.equal(options.frameId, 0); return frame; },
       onHistoryStateUpdated: { addListener(fn) { events.history = fn; } },
+      onCommitted: { addListener(fn) { events.committed = fn; } },
     },
     scripting: {
       executeScript: async ({ func, ...options }) => {
@@ -614,12 +615,19 @@ test("read pins the shared isolated function to the observed main document", asy
     args: [{ expectedURL: browser.url, selector: "main", waitForSelector: "#ready", includeLinks: true }] }]);
   browser.duringInjection(() => browser.frame({ documentId: "document-two" }));
   assert.deepEqual(await browser.request("read", args), { status: "target_changed", final_url: browser.url, read_guard: "document_identity_changed" });
+  // A same-document history update leaves the URL and document identity unchanged, so it does not block a read.
   browser.duringInjection(() => browser.events.history({ tabId: 1, frameId: 0 }));
+  assert.equal((await browser.request("read", args)).text, "Visible text");
+  // A committed navigation still invalidates the read.
+  browser.duringInjection(() => browser.events.committed({ tabId: 1, frameId: 0 }));
   assert.deepEqual(await browser.request("read", args), { status: "target_changed", final_url: browser.url, read_guard: "tab_state_changed",
-    navigation_events: ["onHistoryStateUpdated"] });
+    navigation_events: ["onCommitted"] });
+  // A history update does not hide a document or URL change that happens with it.
+  browser.duringInjection(() => { browser.events.history({ tabId: 1, frameId: 0 }); browser.frame({ documentId: "document-three" }); });
+  assert.equal((await browser.request("read", args)).read_guard, "document_identity_changed");
   browser.frame({ documentId: undefined });
   assert.equal((await browser.request("read", args)).status, "read_unavailable");
-  assert.equal(browser.calls.execute.length, 3);
+  assert.equal(browser.calls.execute.length, 5);
 });
 
 test("read does not inject into a private, changed, or pending target or accept arbitrary code", async () => {

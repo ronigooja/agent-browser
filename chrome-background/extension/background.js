@@ -140,6 +140,9 @@ function stateFor(connection) {
       const entry = refs.get(id);
       if (!entry) return;
       entry.navigation++;
+      // A same-document history update never replaces the document. Reads revalidate the URL and document
+      // identity themselves, so only the other events invalidate them; every other operation keeps `navigation`.
+      if (name !== "onHistoryStateUpdated") entry.documentNavigation = (entry.documentNavigation ?? 0) + 1;
       // Diagnostic only: fixed event names, newest 16.
       if (navigationEventNames.has(name)) {
         (entry.navigationEvents ??= []).push([entry.navigation, name]);
@@ -202,7 +205,7 @@ const readStatuses = new Set([
 async function guardedRead(state, data, expires) {
   let expected = httpURL(data.expected_url).href;
   const entry = state.tab(data.ref);
-  const navigation = entry?.navigation;
+  const navigation = entry?.documentNavigation ?? 0, eventBase = entry?.navigation;
   const before = await currentTab(state, entry);
   let redirected = false, initialDocument;
   if (data.follow_redirects) {
@@ -223,10 +226,10 @@ async function guardedRead(state, data, expires) {
   // Chrome 120+ supports both documentIds injection and webNavigation document IDs.
   // If a document ID is unavailable, never fall back to frame-only injection.
   if (!activeDocument(frame, expected)) return { status: "read_unavailable", final_url: expected };
-  if (!state.active() || state.tab(data.ref) !== entry || entry.navigation !== navigation ||
+  if (!state.active() || state.tab(data.ref) !== entry || (entry.documentNavigation ?? 0) !== navigation ||
       (initialDocument && frame.documentId !== initialDocument)) return readChanged(
     initialDocument && frame.documentId !== initialDocument ? "document_identity_changed" : "tab_state_changed",
-    undefined, navigationSince(entry, navigation));
+    undefined, navigationSince(entry, eventBase));
   if (data.follow_redirects && entry.initialLoad.inspect(httpURL(before.url)?.href, frame.documentId).url !== expected) return readChanged("initial_navigation_unverified");
   if (Date.now() >= expires) return { status: "timeout" };
 
@@ -249,11 +252,11 @@ async function guardedRead(state, data, expires) {
   if (postMismatch) return postMismatch.status === "target_changed" ? {...postMismatch, read_guard: after ? "tab_url_changed" : "tab_unavailable"} :
     redirected ? {status: "page_loading"} : postMismatch;
   const postFrame = await topDocument(entry.id);
-  if (!state.active() || state.tab(data.ref) !== entry || entry.navigation !== navigation || !activeDocument(postFrame, expected) ||
+  if (!state.active() || state.tab(data.ref) !== entry || (entry.documentNavigation ?? 0) !== navigation || !activeDocument(postFrame, expected) ||
       postFrame.documentId !== frame.documentId) return readChanged(
     !postFrame ? "frame_unavailable" : postFrame.documentId !== frame.documentId ? "document_identity_changed" :
       postFrame.url !== expected ? "frame_url_changed" : "tab_state_changed", httpURL(postFrame?.url),
-    navigationSince(entry, navigation));
+    navigationSince(entry, eventBase));
   if (Date.now() >= expires) return { status: "timeout" };
   if (!results) return { status: "read_unavailable", final_url: expected };
   const probe = results[0]?.result;
