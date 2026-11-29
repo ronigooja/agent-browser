@@ -372,8 +372,14 @@ class BrowserService:
                 if mode != "public_background":
                     return result("open_tab_required", browser, "Ask the user to open the exact URL in the intended browser/profile, then try again.")
                 opened = self.open_background(browser, url)
-                if (browser == "safari" and args.get("allow_safari_window_restore") is True
-                        and opened["status"] == "no_regular_window"):
+                if browser == "safari" and opened["status"] == "no_regular_window":
+                    if not args.get("allow_safari_window_restore", False):
+                        return result("no_regular_window", browser,
+                                      "No foreground fallback was attempted. Unless the user is targeting a named Safari profile, "
+                                      "ask whether they authorize briefly activating Safari to open one neutral Personal window "
+                                      "and return focus to the original app. Only if they explicitly approve, retry the original "
+                                      "public_background read with allow_safari_window_restore=true. If they decline or need a "
+                                      "named profile, ask them to open a regular window in the intended profile.")
                     window_ref, failure = self.restore_safari_for_read()
                     if failure:
                         return failure

@@ -29,7 +29,7 @@ INSTRUCTIONS = (
     "With browser_tabs, confirm the existing tab and profile before passing its candidate token. "
     "Only perform user-requested interactions. Obtain explicit approval for submission, publication, purchases, deletion, or other consequential actions, even if done by clicking or pressing a key. "
     "Chrome screenshots require a one-time toolbar permission; normal reads do not. A self-uninstall request or a disconnect is not proof of removal. Do not start cleanup until the user confirms removal and approves moving local files to Trash. "
-    "For a new public_background Safari read only, set allow_safari_window_restore=true only after the user explicitly approves briefly activating Safari to open one neutral Personal window if no eligible regular window is available. Never use this opt-in for a named profile or on resume. "
+    "When a new public_background Safari read returns no_regular_window with a Personal restore offer, ask for explicit approval to briefly activate Safari, open one neutral Personal window, and return focus to the original app before asking the user to open a window manually. Choosing Safari is not approval. If approved, retry the original read with allow_safari_window_restore=true. Never use this opt-in for a named profile or on resume. "
     "The separate Safari front_open_restore setup action is never a read fallback. Obtain approval to briefly activate Safari and independently verify the resulting named profile before sending a target URL. If the result is safari_window_unconfirmed, a window may already exist: inspect it without retrying or sending a target URL. "
     "Do not retry an unconfirmed mutation or switch tabs/windows as a fallback."
 )

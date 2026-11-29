@@ -199,6 +199,13 @@ class ServerTest(unittest.TestCase):
                 output = self.read(browser)
                 self.assertEqual(output["status"], status)
                 self.assertIn("No foreground fallback was attempted", output["message"])
+                if browser == "safari" and status == "no_regular_window":
+                    self.assertIn("ask whether they authorize", output["message"])
+                    self.assertIn("return focus to the original app", output["message"])
+                    self.assertIn("explicitly approve", output["message"])
+                    self.assertIn("allow_safari_window_restore=true", output["message"])
+                else:
+                    self.assertNotIn("allow_safari_window_restore", output["message"])
                 self.assertNotIn("cleanup_token", output)
                 self.assertEqual([operation for operation, _, _ in backend.calls], ["status", "find", "window_snapshot"])
 
@@ -270,6 +277,7 @@ class ServerTest(unittest.TestCase):
         self.safari.opened = {"status": "no_regular_window"}
         output = self.read("safari", allow_safari_window_restore=True)
         self.assertEqual(output["status"], "no_regular_window")
+        self.assertNotIn("allow_safari_window_restore", output["message"])
         self.assertNotIn("cleanup_token", output)
         self.assertEqual([op for op, _, _ in self.safari.calls], ["status", "find", "window_snapshot", "personal_open_restore", "personal_bootstrap_open"])
 
