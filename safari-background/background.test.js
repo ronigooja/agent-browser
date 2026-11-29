@@ -575,9 +575,9 @@ test("Personal creates a neutral window and opens only with its one-use proof af
   assert.equal(b.windowCreates[0].url, "about:blank");
   b.fireFocus(-1);
   b.resetBootstrapMemory();
-  const payload = {url, window_ref: candidate.window_ref};
+  const payload = {url, window_ref: candidate.window_ref, window_id: candidate.window_id, tab_id: candidate.tab_id};
+  assert.equal((await b.call("personal_bootstrap_open", {...payload, tab_id: candidate.tab_id + 1})).status, "window_snapshot_unavailable");
   assert.equal((await b.call("personal_bootstrap_open", payload)).status, "ok");
-  assert.equal((await b.call("personal_bootstrap_open", payload)).status, "window_snapshot_unavailable");
   assert.equal(b.counters().creates, 1);
 });
 

@@ -87,7 +87,9 @@ function validPayload(operation, data) {
     !!data.source.trim() && data.source.length <= 8000 && !data.source.includes("\0");
   if (operation === "find") return only("url", "include_private") && !!httpURL(data.url) &&
     (!("include_private" in data) || data.include_private === true);
-  if (operation === "open" || operation === "personal_bootstrap_open") return only("url", "window_ref") && !!httpURL(data.url) && ref(data.window_ref);
+  if (operation === "open") return only("url", "window_ref") && !!httpURL(data.url) && ref(data.window_ref);
+  if (operation === "personal_bootstrap_open") return only("url", "window_ref", "window_id", "tab_id") &&
+    !!httpURL(data.url) && ref(data.window_ref) && isID(data.window_id) && isID(data.tab_id);
   if (operation === "front_open") return only("url") && !!httpURL(data.url);
   if (operation === "tab") return pinned() && only("ref", "expected_url", "kind", "url") &&
     ["navigate", "activate", "close"].includes(data.kind) && (data.kind === "navigate" ? !!httpURL(data.url) : !("url" in data));
@@ -651,22 +653,19 @@ async function open({url, window_ref}, expires) {
 
 async function openPersonalBootstrap(payload, expires) {
   if (enabledProfile !== defaultProfile || !defaultCapability || !bindingRevision) return {status: "window_snapshot_unavailable"};
-  const key = "personalBootstrapProof";
-  const {[key]: proof} = await browser.storage.local.get(key);
-  if (proof?.ref !== payload.window_ref || proof.revision !== bindingRevision || expired(proof.expires)) return {status: "window_snapshot_unavailable"};
-  await browser.storage.local.remove(key);
+  // The native host consumes the restore receipt and supplies the IDs in this lease.
   const selection = selectionEpoch, creation = windowCreationEpoch, activation = lastActivation;
   const windows = await browser.windows.getAll({populate: true});
   const window = Array.isArray(windows) && windows.length === 1 ? windows[0] : null;
   const tab = window?.tabs?.length === 1 ? window.tabs[0] : null;
   if (selection !== selectionEpoch || creation !== windowCreationEpoch || activation !== lastActivation ||
-      expired(expires) || expired(proof.expires) || !normal(window) || window.id !== proof.window ||
-      !windowTab(tab, window) || tab.id !== proof.tab || tab.active !== true ||
+      expired(expires) || !normal(window) || window.id !== payload.window_id ||
+      !windowTab(tab, window) || tab.id !== payload.tab_id || tab.active !== true ||
       (tab.url && tab.url !== bootstrapURL) || (tab.pendingUrl && tab.pendingUrl !== bootstrapURL)) return {status: "window_snapshot_unavailable"};
   personalBootstrap = {selection, window: window.id, tab: tab.id};
   windowRefs.clear();
   windowRefs.set(payload.window_ref, {window, selection, creation, bootstrap: true,
-    tabActivation: tabActivationEpoch, expires: proof.expires});
+    tabActivation: tabActivationEpoch, expires});
   return open(payload, expires);
 }
 
@@ -792,10 +791,8 @@ async function frontOpenRestore(expires, authorize, trace) {
           windowSnapshotEpoch++;
           const window_ref = `${instance}.${crypto.randomUUID()}`;
           if (!bindingRevision) return rejected(1);
-          await browser.storage.local.set({personalBootstrapProof: {ref: window_ref, revision: bindingRevision,
-            window: candidate.id, tab: tab.id, expires: Date.now() + 25000}});
           if (selectionBlock() || windowCreationEpoch !== creation + 1) return rejected(1);
-          return {status: "safari_window_candidate", window_ref,
+          return {status: "safari_window_candidate", window_ref, window_id: candidate.id, tab_id: tab.id,
             ...(trace ? {trace_stage: "packaged_candidate", trace_checks: 0} : {})};
         }
         if (Date.now() + 150 >= stopAt) break;

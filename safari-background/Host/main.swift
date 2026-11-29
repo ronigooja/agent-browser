@@ -126,7 +126,6 @@ func run(_ request: [String: Any], id: String) throws -> [String: Any] {
     }
 
     var browserRequest = request
-    let bytes = try IPC.json(browserRequest)
     var published = false
     var prepared = false
     var publishedExpiry = expires
@@ -196,10 +195,12 @@ func run(_ request: [String: Any], id: String) throws -> [String: Any] {
                     guard Set(payload.keys) == ["url", "window_ref"], let ref = payload["window_ref"] as? String,
                           let receipt = state.personalReceipt, receipt.expires > IPC.now,
                           receipt.revision == binding.2.revision, receipt.ref == ref,
-                          receipt.foregroundPID == workspace.frontmostApplication?.processIdentifier else {
+                          receipt.foregroundPID == workspace.frontmostApplication?.processIdentifier,
+                          let windowID = receipt.windowID, let tabID = receipt.tabID else {
                         return response("window_snapshot_unavailable")
                     }
                     state.personalReceipt = nil
+                    browserRequest["payload"] = payload.merging(["window_id": windowID, "tab_id": tabID]) { original, _ in original }
                 }
                 if mutation && !personalOpen && instance == nil { return response(operation == "close" ? "cleanup_instance_changed" : "disconnected") }
                 if mutation, let instance, ["close", "tab", "page"].contains(operation) {
@@ -210,7 +211,7 @@ func run(_ request: [String: Any], id: String) throws -> [String: Any] {
                 }
                 if qualification { browserRequest["expires"] = leaseExpiry }
                 state.lease = IPC.Lease(id: id, profile: profile, instance: mutation && !personalOpen ? instance : nil,
-                                        expires: leaseExpiry, request: qualification ? try IPC.json(browserRequest) : bytes,
+                                         expires: leaseExpiry, request: try IPC.json(browserRequest),
                                         claim: nil, result: nil, qualificationArmID: armID)
                 prepared = qualification
                 publishedExpiry = leaseExpiry
@@ -485,11 +486,13 @@ func runFrontWindow(id: String, profile: UUID, browser: NSRunningApplication?, e
             focusOutcome = focus
             if personal {
                 guard focus == "restored" || focus == "already_safari" else { return uncertain }
-                guard let revision, let ref = answer["window_ref"] as? String else { return uncertain }
+                guard let revision, let ref = answer["window_ref"] as? String,
+                      let windowID = IPC.integer(answer.removeValue(forKey: "window_id")),
+                      let tabID = IPC.integer(answer.removeValue(forKey: "tab_id")) else { return uncertain }
                 do {
                     try IPC.access(root) { state, update in
                         state.personalReceipt = IPC.State.PersonalReceipt(ref: ref, revision: revision, expires: IPC.now + 22000,
-                                                                         foregroundPID: binding.original.pid)
+                                                                         foregroundPID: binding.original.pid, windowID: windowID, tabID: tabID)
                         update = true
                     }
                 } catch { return uncertain }
@@ -776,7 +779,7 @@ func verifyGate() -> Bool {
     unsafeFrontWindow["payload"] = ["url": "https://example.com/private"]
     let frontCandidate: [String: Any] = ["v": IPC.version, "id": id, "status": "safari_window_candidate"]
     let personalRef = instance.uuidString.lowercased() + "." + UUID().uuidString.lowercased()
-    let personalCandidate = frontCandidate.merging(["window_ref": personalRef]) { first, _ in first }
+    let personalCandidate = frontCandidate.merging(["window_ref": personalRef, "window_id": 10, "tab_id": 11]) { first, _ in first }
     var unsafePersonalWindow = unsafeFrontWindow
     unsafePersonalWindow["operation"] = "personal_open_restore"
     guard let frontExpired = try? run(frontWindow, id: id), frontExpired["status"] as? String == "safari_window_blocked",
