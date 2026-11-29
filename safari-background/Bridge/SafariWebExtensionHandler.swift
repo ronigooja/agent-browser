@@ -148,17 +148,26 @@ final class SafariWebExtensionHandler: NSObject, NSExtensionRequestHandling {
     }
 
     private func checkFrontWindow(_ id: String, root: URL, sender: IPC.Binding) throws -> [String: Any] {
-        try IPC.access(root) { state, update in
-            guard var lease = state.lease, lease.frontGate == .ready, state.presence?.sender == sender,
-                  state.presence?.frontWindowVersion == IPC.frontWindowVersion,
-                  lease.acceptsFrontWindow(sender, id: id, now: IPC.now) else { throw IPCError("result_rejected") }
-            lease.frontGate = .checking
-            state.lease = lease
-            update = true
+        let deadline = ProcessInfo.processInfo.systemUptime + 0.35
+        while true {
+            do {
+                try IPC.access(root) { state, update in
+                    guard var lease = state.lease, lease.frontGate == .ready, state.presence?.sender == sender,
+                          state.presence?.frontWindowVersion == IPC.frontWindowVersion,
+                          lease.acceptsFrontWindow(sender, id: id, now: IPC.now) else { throw IPCError("result_rejected") }
+                    lease.frontGate = .checking
+                    state.lease = lease
+                    update = true
+                }
+                break
+            } catch let error as IPCError where error.status == "busy" {
+                // The state lock was not acquired, so the transition was not published.
+                Thread.sleep(forTimeInterval: 0.01)
+                if ProcessInfo.processInfo.systemUptime >= deadline { throw error }
+            }
         }
         // Wait briefly for the already-running caller to check focus; hold no mailbox lock while waiting.
-        let deadline = ProcessInfo.processInfo.systemUptime + 0.35
-        repeat {
+        while ProcessInfo.processInfo.systemUptime < deadline {
             do {
                 let dispatchExpiry = try IPC.access(root) { state, update -> Int64? in
                     guard var lease = state.lease, state.presence?.sender == sender,
@@ -176,8 +185,8 @@ final class SafariWebExtensionHandler: NSObject, NSExtensionRequestHandling {
                 if let dispatchExpiry { return ["status": "front_window_authorized", "expires": dispatchExpiry] }
             } catch let error as IPCError where error.status == "busy" { /* Host is checking. */ }
             Thread.sleep(forTimeInterval: 0.01)
-        } while ProcessInfo.processInfo.systemUptime < deadline
-        throw IPCError("result_rejected")
+        }
+        throw IPCError("front_window_authorization_timeout")
     }
 
     private func checkPersonalHandback(_ id: String, root: URL, sender: IPC.Binding) throws -> [String: Any] {

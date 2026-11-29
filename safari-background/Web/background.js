@@ -760,7 +760,12 @@ async function frontOpenRestore(expires, authorize, trace, personalURL, handback
   let authorization;
   try { authorization = await authorize(); }
   catch (_) { return blocked(noAuthorization); }
-  if (authorization?.status !== "front_window_authorized" || !Number.isSafeInteger(authorization.expires)) return blocked(noAuthorization);
+  if (authorization?.status !== "front_window_authorized" || !Number.isSafeInteger(authorization.expires)) {
+    if (personal && authorization?.status === "busy") return blocked("dispatch_authorization_busy");
+    if (personal && authorization?.status === "result_rejected") return blocked("dispatch_authorization_rejected");
+    if (personal && authorization?.status === "front_window_authorization_timeout") return blocked("dispatch_authorization_timeout");
+    return blocked(noAuthorization);
+  }
   reason = (await snapshotBlock()) ?? stabilityBlock();
   if (reason) return blocked(reason);
   if (expired(authorization.expires)) return blocked("lease_expired");

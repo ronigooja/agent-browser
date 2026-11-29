@@ -64,6 +64,9 @@ enum IPC {
         case originalForegroundChanged = "original_foreground_changed"
         case safariTabActivationChanged = "safari_tab_activation_changed"
         case dispatchAuthorizationUnavailable = "dispatch_authorization_unavailable"
+        case dispatchAuthorizationBusy = "dispatch_authorization_busy"
+        case dispatchAuthorizationRejected = "dispatch_authorization_rejected"
+        case dispatchAuthorizationTimeout = "dispatch_authorization_timeout"
         case consoleUnverified = "console_unverified"
         case extensionNotFresh = "extension_not_fresh"
         case personalProfileRequired = "personal_profile_required"
@@ -79,7 +82,8 @@ enum IPC {
 
         var allowedFromExtension: Bool {
             switch self {
-            case .foregroundUnverified, .safariTabActivationChanged, .dispatchAuthorizationUnavailable, .leaseExpired, .permissionsUnverified,
+            case .foregroundUnverified, .safariTabActivationChanged, .dispatchAuthorizationUnavailable,
+                 .dispatchAuthorizationBusy, .dispatchAuthorizationRejected, .dispatchAuthorizationTimeout, .leaseExpired, .permissionsUnverified,
                  .windowSnapshotUnavailable, .extensionWindowsPresent: return true
             default: return false
             }

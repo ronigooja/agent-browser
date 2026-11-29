@@ -666,8 +666,17 @@ test("Personal requires the connected profile, the target payload and an unfilte
 
 test("Personal reports an unavailable dispatch grant without opening a window", async () => {
   const b = await harness({personal: true});
-  const result = await b.restorePersonal("https://requested.test/", undefined, async () => ({status: "result_rejected"}));
-  assert.equal(result.reason, "dispatch_authorization_unavailable");
+  for (const [status, reason] of [
+    ["busy", "dispatch_authorization_busy"],
+    ["result_rejected", "dispatch_authorization_rejected"],
+    ["front_window_authorization_timeout", "dispatch_authorization_timeout"],
+    ["invalid_request", "dispatch_authorization_unavailable"],
+  ]) {
+    let calls = 0;
+    const result = await b.restorePersonal("https://requested.test/", undefined, async () => { calls++; return {status}; });
+    assert.equal(result.reason, reason);
+    assert.equal(calls, 1);
+  }
   assert.equal(b.windowCreates.length, 0);
 });
 
