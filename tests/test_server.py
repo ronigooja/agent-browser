@@ -733,6 +733,20 @@ class ServerTest(unittest.TestCase):
                     else:
                         self.assertNotIn("text", result)
 
+    def test_created_tab_uses_browser_root_path_without_claiming_a_redirect(self):
+        for browser, backend in (("safari", self.safari), ("chrome", self.chrome)):
+            for suffix in ("", "?a=1&a=2#section", "?#"):
+                with self.subTest(browser=browser, suffix=suffix):
+                    url, final = "https://example.org" + suffix, "https://example.org/" + suffix
+                    backend.created(url=final)
+                    backend.opened["redirect_tracking"] = True
+                    backend.pages = [{"status": "ok", "final_url": final, "text": "Example Domain"}] * 8
+                    result = self.read(browser, url=url)
+                    self.assertEqual(backend.calls[-1][1], {"ref": tab()["ref"], "expected_url": final,
+                                                           "follow_redirects": True})
+                    self.assertEqual((result["status"], result["final_url"]), ("ok", final))
+                    self.assertNotIn("redirected", result)
+
     def test_chrome_setup_adapter_stages_without_launching_and_does_not_pollute_stdout(self):
         class Bridge:
             def install(self, profile, *, open_settings):

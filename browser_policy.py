@@ -30,6 +30,11 @@ def url_key(value):
             url.path or "/", url.query, url.fragment)
 
 
+def with_root_path(url):
+    """Serialize the empty path of a validated HTTP(S) URL without changing its other components."""
+    return re.sub(r"^(https?://[^/?#]+)(?=[?#]|$)", r"\1/", url)
+
+
 def query_pairs(query):
     if re.search(r"%(?![0-9a-fA-F]{2})", query):
         raise ValueError("Malformed query encoding")

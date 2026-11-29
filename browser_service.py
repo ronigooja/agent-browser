@@ -5,7 +5,7 @@ import secrets
 import time
 
 from browser_policy import (BROWSERS, MODES, POLICIES, QUERY_RETRY, clipped, page_output,
-                            result, sanitized_url, token_valid, url_key, url_mismatch)
+                             result, sanitized_url, token_valid, url_key, url_mismatch, with_root_path)
 
 
 REQUEST_TIMEOUT = 5
@@ -425,7 +425,7 @@ class BrowserService:
         return self.read_tab(args, browser, url, expected, policy, tab, created, candidate is not None, redirect_tracking)
 
     def read_tab(self, args, browser, url, expected, policy, tab, created, confirmed, redirect_tracking=False):
-        payload = {"ref": tab.ref, "expected_url": url if redirect_tracking else tab.url}
+        payload = {"ref": tab.ref, "expected_url": with_root_path(url) if redirect_tracking else tab.url}
         if redirect_tracking:
             payload["follow_redirects"] = True
         payload.update({key: args[key] for key in ("selector", "wait_for_selector", "include_links") if key in args})
