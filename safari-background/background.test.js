@@ -17,7 +17,7 @@ const viewportCrop = {x: 0, y: 0, width: 800, height: 600, viewport_width: 800, 
 async function harness({windows = [], grant = true, privateAccess = false, ignoreDocumentTarget = false,
   getAll, nativeMessage, checkPrivate, pageResult, captureImage, operationChangedDocument = false,
   captureEvent, redirect, createdRedirect, qualificationEvent, qualificationThrows = false, checkGrant, focusPageSignal = "valid", initiallySelected = true,
-  personal = false, hideBootstrapURL = false} = {}) {
+  personal = false, hideBootstrapURL = false, delayedWindowCreated = false} = {}) {
   let scripts = 0, creates = 0, closes = 0, focuses = 0, captures = 0;
   const windowCreates = [];
   let frameId = documentId;
@@ -34,6 +34,7 @@ async function harness({windows = [], grant = true, privateAccess = false, ignor
   const onRemoved = events(), onActivated = events(), onFocusChanged = events(), onCommitted = events(), onCreated = events();
   const onUpdated = events(), onReplaced = events(), onDetached = events(), onAttached = events();
   const requestStart = events(), requestRedirect = events(), requestDone = events(), requestError = events();
+  let deferredCreated, populatedSnapshots = 0;
   const profile = personal ? "00000000-0000-0000-0000-000000000001" : randomUUID();
   const window = () => windows[0];
   const browser = {
@@ -87,6 +88,10 @@ async function harness({windows = [], grant = true, privateAccess = false, ignor
         return captureImage;
       }},
     windows: {getAll: async options => {
+       if (deferredCreated && options?.populate && ++populatedSnapshots === 2) {
+         onCreated.fire(deferredCreated);
+         deferredCreated = undefined;
+       }
       const rows = getAll ? await getAll(options) : windows;
       const target = browser.runtime.getURL("focus-window.html");
       const tab = options?.populate && rows?.[0]?.tabs?.[0];
@@ -107,7 +112,8 @@ async function harness({windows = [], grant = true, privateAccess = false, ignor
             ...(qualificationEvent === "inactive" ? {active: false} : {}),
             ...(qualificationEvent === "pending" ? {pendingUrl: url} : {})}]};
         windows = [created];
-        onCreated.fire(qualificationEvent === "other_window" ? {id: 11} : created);
+         if (delayedWindowCreated) deferredCreated = created;
+         else onCreated.fire(qualificationEvent === "other_window" ? {id: 11} : created);
         if (qualificationEvent === "focus") onFocusChanged.fire(10);
         return created;
       },
@@ -557,7 +563,7 @@ test("a matching guarded document can be read", async () => {
 });
 
 test("Personal creates a neutral window and opens only with its one-use proof after handback", async () => {
-  const b = await harness({personal: true, hideBootstrapURL: true});
+  const b = await harness({personal: true, hideBootstrapURL: true, delayedWindowCreated: true});
   const candidate = await b.restore();
   assert.equal(candidate.status, "safari_window_candidate");
   assert.equal(b.windowCreates[0].url, "about:blank");

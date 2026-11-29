@@ -8,8 +8,8 @@
     <key>CFBundleInfoDictionaryVersion</key><string>6.0</string>
     <key>CFBundleName</key><string>$(PRODUCT_NAME)</string>
     <key>CFBundlePackageType</key><string>XPC!</string>
-    <key>CFBundleShortVersionString</key><string>0.5.1</string>
-    <key>CFBundleVersion</key><string>12</string>
+    <key>CFBundleShortVersionString</key><string>0.5.2</string>
+    <key>CFBundleVersion</key><string>13</string>
     <key>AgentBrowserAppGroup</key><string>$(AGENT_BROWSER_APP_GROUP)</string>
     <key>NSExtension</key>
     <dict>

@@ -748,6 +748,39 @@ async function frontOpenRestore(expires, authorize, trace) {
   let stage = "create_rejected";
   try {
     const created = await browser.windows.create({url: targetURL, type: "normal", focused: true, incognito: false});
+    if (personal) {
+      const stopAt = Math.min(expires, Date.now() + 1000);
+      const rejected = (checks = 0) => trace ? {...unavailable, trace_stage: "postcheck_failed", trace_checks: checks} : unavailable;
+      if (!normal(created)) return rejected(8);
+      for (let sample = 0; sample < 7; sample++) {
+        const windows = await browser.windows.getAll({populate: true});
+        const candidate = Array.isArray(windows) && windows.length === 1 ? windows[0] : null;
+        const tab = Array.isArray(candidate?.tabs) && candidate.tabs.length === 1 ? candidate.tabs[0] : null;
+        if (await setupStatus() !== "ok" || selectionBlock()) return rejected(1);
+        if (!Array.isArray(windows) || windows.length > 1 || windowCreationEpoch > creation + 1 ||
+            (windowCreationEpoch === creation + 1 && lastCreatedWindow !== created.id) ||
+            (candidate && (!normal(candidate) || candidate.id !== created.id))) return rejected(128);
+        if (tab && (!regular(tab) || tab.windowId !== created.id ||
+            (tab.url != null && tab.url !== "" && tab.url !== bootstrapURL) ||
+            (tab.pendingUrl && tab.pendingUrl !== bootstrapURL))) return rejected(4096);
+        const initial = created.tabs?.length === 1 ? created.tabs[0] : null;
+        if (tab && isID(initial?.id) && initial.id !== tab.id) return rejected(512);
+        // Safari may resolve windows.create before onCreated or before the tab is observable.
+        if (windowCreationEpoch === creation + 1 && candidate?.focused === true && tab?.active === true) {
+          personalBootstrap = {selection, window: candidate.id, tab: tab.id};
+          windowRefs.clear();
+          windowSnapshotEpoch++;
+          const window_ref = `${instance}.${crypto.randomUUID()}`;
+          windowRefs.set(window_ref, {window: candidate, selection, creation: windowCreationEpoch,
+            bootstrap: true, tabActivation: tabActivationEpoch, expires: Date.now() + 10000});
+          return {status: "safari_window_candidate", window_ref,
+            ...(trace ? {trace_stage: "packaged_candidate", trace_checks: 0} : {})};
+        }
+        if (Date.now() + 150 >= stopAt) break;
+        await new Promise(resolve => setTimeout(resolve, 150));
+      }
+      return rejected(4);
+    }
     const createdAt = performance.now();
     // Only re-read a still-matching candidate whose committed URL has not been reported yet.
     // A known different URL or pending destination is never eligible for another read.
@@ -799,21 +832,6 @@ async function frontOpenRestore(expires, authorize, trace) {
           failed(tab.active !== true, 2048)) return failure(checks);
        if (attempt === 0) { firstTabID = tab.id; firstActivation = lastActivation; }
        if (tab.id !== firstTabID || lastActivation !== firstActivation) return unavailable;
-      if (personal) {
-        // Safari can hide about:blank's URL. Require the exact creation event and the
-        // matching singleton window; also match the returned tab when Safari includes it.
-        const initial = Array.isArray(created.tabs) && created.tabs.length === 1 ? created.tabs[0] : null;
-        if ((created.tabs !== undefined && (!regular(initial) || initial.id !== tab.id || initial.windowId !== candidate.id)) ||
-            (tab.url != null && tab.url !== "" && tab.url !== bootstrapURL) ||
-            (tab.pendingUrl !== undefined && tab.pendingUrl !== bootstrapURL)) return unavailable;
-        personalBootstrap = {selection, window: candidate.id, tab: tab.id};
-        windowRefs.clear();
-        windowSnapshotEpoch++;
-        const window_ref = `${instance}.${crypto.randomUUID()}`;
-        windowRefs.set(window_ref, {window: candidate, selection, creation: windowCreationEpoch,
-          bootstrap: true, tabActivation: tabActivationEpoch, expires: Date.now() + 10000});
-        return {status: "safari_window_candidate", window_ref};
-      }
       if (attempt > 0 && Date.now() >= settleUntil) return failure(4096, timeBudget |
         (tab.url === targetURL ? 0 : urlTrace(tab.url)) | await observeRejectedURL(tab, timeBudget));
       if (tab.url !== targetURL) {
