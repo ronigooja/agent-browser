@@ -719,6 +719,17 @@ class ServerTest(unittest.TestCase):
         self.assertIs(flag["default"], False)
         self.assertNotIn("allow_safari_window_restore", read_schema["required"])
 
+        instructions = replies[3]["result"]["instructions"]
+        self.assertIn("including X and other social sites", instructions)
+        self.assertIn("Choosing a browser or profile, or already being signed in, is not a request", instructions)
+        self.assertIn("Once connected, continue automatically on the same requested URL in public_background", instructions)
+        self.assertIn("do not preserve a mistakenly chosen session_tab", instructions)
+        self.assertIn("Blank pages, loading, empty results, and timeouts do not establish a need to sign in", instructions)
+        read_tool = next(tool for tool in replies[-1]["result"]["tools"] if tool["name"] == "read_page")
+        self.assertIn("generic research and public URLs", read_tool["description"])
+        self.assertIn("only for explicitly login-dependent tasks", read_schema["properties"]["mode"]["description"])
+        self.assertIn("timeout is not evidence login is required", read_schema["properties"]["wait_for_selector"]["description"])
+
     def test_query_policy_preserves_key_value_multiplicity_and_fragment(self):
         expected = url_key(URL)
         self.assertIsNone(url_mismatch(ADDED, expected, "allow_added_query"))
