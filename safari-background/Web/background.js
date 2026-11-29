@@ -2,10 +2,6 @@
 
 const app = "com.ronigooja.agentbrowser.safaribackground";
 const instance = crypto.randomUUID();
-// Event-order diagnostics are limited to local test pages.
-const observeRedirect = createRedirectObserver(browser, httpURL, url =>
-  ["127.0.0.1", "localhost", "[::1]"].includes(httpURL(url)?.hostname),
-  ["http://127.0.0.1/t4-delayed-start", "http://127.0.0.1/t4-fresh-start", "http://127.0.0.1/form"]);
 const origins = ["http://*/*", "https://*/*"];
 const uuid = /^[\da-f]{8}(?:-[\da-f]{4}){3}-[\da-f]{12}$/i;
 const defaultProfile = "00000000-0000-0000-0000-000000000001";
@@ -106,8 +102,7 @@ function validPayload(operation, data) {
       (!("raw" in data) || typeof data.raw === "boolean");
   }
   if (operation === "close") return only("ref", "ownership") && ref(data.ref) && typeof data.ownership === "string" && uuid.test(data.ownership);
-  return operation === "read" && only("ref", "expected_url", "selector", "wait_for_selector", "include_links", "follow_redirects") &&
-    (!("follow_redirects" in data) || data.follow_redirects === true) &&
+  return operation === "read" && only("ref", "expected_url", "selector", "wait_for_selector", "include_links") &&
     ref(data.ref) && !!httpURL(data.expected_url) &&
     (!("selector" in data) || selector(data.selector)) && (!("wait_for_selector" in data) || selector(data.wait_for_selector)) &&
     (!("include_links" in data) || typeof data.include_links === "boolean");
@@ -137,7 +132,6 @@ async function siteAccessStatus() {
 
 function forget(id) {
   const entry = tabs.get(id);
-  entry?.initialLoad?.stop();
   if (entry) refs.delete(entry.ref);
   tabs.delete(id);
 }
@@ -226,7 +220,8 @@ async function currentTab(entry) {
 
 const observed = tab => httpURL(tab?.pendingUrl ?? tab?.url);
 const changed = url => ({status: "target_changed", ...(url ? {final_url: url.href} : {})});
-function boundary(tab, expected) {
+function boundary(tab, expected, committedOnly = false) {
+  if (committedOnly && tab?.pendingUrl !== undefined) return {status: "page_loading"};
   const url = observed(tab);
   if (url?.href !== expected) return changed(url);
   if (tab.pendingUrl !== undefined || tab.discarded === true || tab.status === "loading" || httpURL(tab.url)?.href !== expected) {
@@ -257,7 +252,7 @@ function originAllowed(expected) {
 const readStatuses = new Set(["ok", "verification_required", "passive_challenge", "login_required", "page_loading",
   "content_not_ready", "invalid_wait_selector", "invalid_selector", "no_match", "no_content"]);
 
-async function pinDocument({ref, expected_url}, expires) {
+async function pinDocument({ref, expected_url}, expires, committedOnly = false) {
   const selection = selectionEpoch;
   const expected = httpURL(expected_url).href;
   const unavailable = {status: "read_unavailable", final_url: expected};
@@ -265,7 +260,7 @@ async function pinDocument({ref, expected_url}, expires) {
   const entry = refs.get(ref);
   if (!entry) return changed();
   const navigation = entry.navigation;
-  const mismatch = boundary(await currentTab(entry), expected);
+  const mismatch = boundary(await currentTab(entry), expected, committedOnly);
   if (mismatch) return mismatch;
   const frame = await topDocument(entry.id);
   if (frame?.url && frame.url !== expected) return changed(httpURL(frame.url));
@@ -289,13 +284,13 @@ async function pinDocument({ref, expected_url}, expires) {
   }
   if (await setupStatus() !== "ok") return unavailable;
   const current = await currentTab(entry);
-  const currentMismatch = boundary(current, expected);
+  const currentMismatch = boundary(current, expected, committedOnly);
   if (currentMismatch) return currentMismatch;
   const pin = await topDocument(entry.id);
   if (selection !== selectionEpoch || refs.get(ref) !== entry || entry.navigation !== navigation || !trustedDocument(pin, expected) ||
       pin.documentId !== frame.documentId) return changed();
   if (expired(expires)) return {status: "timeout"};
-  return {entry, tab: current, expected, frame, selection, navigation, expires, script};
+  return {entry, tab: current, expected, frame, selection, navigation, expires, script, committedOnly};
 }
 
 const stillPinned = ({entry, selection, navigation, expires}) => selection === selectionEpoch &&
@@ -307,7 +302,7 @@ async function checkPin(pin) {
     return {status: "read_unavailable", final_url: expected};
   }
   const tab = await currentTab(entry);
-  const mismatch = boundary(tab, expected);
+  const mismatch = boundary(tab, expected, pin.committedOnly);
   if (mismatch) return mismatch;
   const post = await topDocument(entry.id);
   if (expired(expires)) return {status: "timeout"};
@@ -528,49 +523,19 @@ async function captureChunk({image_ref, offset}) {
 
 async function read(data, expires) {
   const {selector, wait_for_selector, include_links} = data;
-  let redirected = false, entry;
-  const redirectChanged = (reason, url) => ({...changed(url), redirect_reason: reason});
-  if (data.follow_redirects) {
-    entry = refs.get(data.ref);
-    if (!entry?.initialLoad || entry.initialURL !== httpURL(data.expected_url).href) return redirectChanged("tracking_anchor_unavailable");
-    const current = await currentTab(entry);
-    if (!current) return redirectChanged("tracked_tab_unavailable");
-    const frame = await topDocument(entry.id);
-    const evidence = entry.initialLoad.inspect(httpURL(current.url)?.href, frame?.documentId);
-    if (evidence.pending) return {status: "page_loading", redirect_reason: evidence.reason};
-    if (evidence.failed) {
-      const reply = redirectChanged(evidence.reason, observed(current));
-      const before = entry.initialLoad.traceSnapshot();
-      if (!before) return reply;
-      const budget = Math.min(500, expires - Date.now() - 100);
-      if (budget > 0) await new Promise(resolve => setTimeout(resolve, budget));
-      return {...reply, redirect_trace: {before, after: entry.initialLoad.traceSnapshot()}};
-    }
-    data = {...data, expected_url: evidence.url};
-    redirected = evidence.redirected;
-  }
-  const pin = await pinDocument(data, expires);
-  if (pin.status) return redirected && pin.status === "page_loading" ? {status: "page_loading"} : pin;
-  if (entry) {
-    const evidence = entry.initialLoad.inspect(httpURL(pin.tab.url)?.href, pin.frame.documentId);
-    if (evidence.url !== pin.expected) return redirectChanged(evidence.reason ?? "pinned_destination_mismatch");
-  }
+  // Do not report a pending destination as a page Safari has reached.
+  const pin = await pinDocument(data, expires, true);
+  if (pin.status) return pin;
   const {script, frame, expected} = pin;
   const results = await script(frame.documentId, readPage, [{expectedURL: expected,
     ...(selector !== undefined ? {selector} : {}), ...(wait_for_selector !== undefined ? {waitForSelector: wait_for_selector} : {}),
     includeLinks: include_links === true}]).catch(() => null);
   const post = await checkPin(pin);
-  if (post.status) return redirected && post.status === "page_loading" ? {status: "page_loading"} : post;
+  if (post.status) return post;
   const result = pinnedResult(results, frame);
   if (!result) return {status: "read_unavailable", final_url: expected};
   if (!readStatuses.has(result?.status) || (result.status === "ok" && result.final_url !== expected)) return changed();
-  if (entry) {
-    const evidence = entry.initialLoad.inspect(httpURL(post.tab.url)?.href, frame.documentId);
-    if (evidence.url !== expected) return redirectChanged(evidence.reason ?? "pinned_destination_mismatch");
-  }
-  const trace = entry?.initialLoad.traceSnapshot();
-  return {...result, final_url: expected, ...(redirected ? {redirected: true} : {}),
-    ...(trace ? {redirect_trace: {before: trace, after: trace}} : {})};
+  return {...result, final_url: expected};
 }
 
 async function find({url, include_private}, expires) {
@@ -643,13 +608,10 @@ async function open({url, window_ref}, expires) {
       observedActivation !== lastActivation || proof.creation !== windowCreationEpoch || expired(proof.expires)) return {status: "window_snapshot_unavailable"};
   if (expired(expires)) return {status: "timeout"};
   const activation = lastActivation;
-  const initialLoad = observeRedirect(target.href);
-  let keepLoad = false;
   try {
     const tab = await browser.tabs.create({windowId: window.id, active: false, url: target.href});
     if (expired(expires) || !regular(tab) || tab.windowId !== window.id || tab.active !== false ||
         tab.id === selected[0].id || window.tabs.some(existing => existing.id === tab.id) || tabs.has(tab.id)) return {status: "open_unconfirmed"};
-    initialLoad?.attach(tab.id);
     const snapshot = await browser.windows.get(window.id, {populate: true});
     if (!normal(snapshot) || snapshot.id !== window.id || !Array.isArray(snapshot.tabs) ||
         snapshot.focused !== window.focused) return {status: "open_unconfirmed"};
@@ -657,15 +619,13 @@ async function open({url, window_ref}, expires) {
     const active = snapshot.tabs.filter(item => item.active === true);
     if (await setupStatus() !== "ok" || lastActivation !== activation || proof.creation !== windowCreationEpoch || selection !== selectionEpoch || expired(expires) || !regular(current) || current.windowId !== window.id || current.active !== false ||
         active.length !== 1 || active[0].id !== selected[0].id) return {status: "open_unconfirmed"};
-    const description = describe(current, observed(current) ?? target);
+    const description = describe(current, httpURL(current.url) ?? target);
     if (!description) return {status: "open_unconfirmed"};
     const ownership = crypto.randomUUID();
     const entry = refs.get(description.ref);
     entry.ownership = {token: ownership, window: window.id};
-    if (initialLoad) { entry.initialLoad = initialLoad; entry.initialURL = target.href; keepLoad = true; }
-    return {status: "ok", tab: description, created: true, ownership, ...(keepLoad ? {redirect_tracking: true} : {})};
+    return {status: "ok", tab: description, created: true, ownership};
   } catch (_) { return {status: "open_unconfirmed"}; }
-  finally { if (!keepLoad) initialLoad?.stop(); }
 }
 
 async function closeOwned({ref, ownership}, expires) {
@@ -862,9 +822,7 @@ async function frontOpenRestore(expires, authorize, trace, personalURL, handback
 
 async function openPersonalTarget(target, expires, creation, selectionBlock, handback, trace) {
   const uncertain = stage => ({status: "safari_window_unconfirmed", ...(trace ? {trace_stage: stage} : {})});
-  // Capture the first request before dispatch; a changed URL needs positive HTTP redirect evidence.
-  const initialLoad = observeRedirect(target);
-  let keepLoad = false, stage = "create_rejected", createdTab, sawCreation = false, identityLost = false, createdWindow;
+  let stage = "create_rejected", createdTab, sawCreation = false, identityLost = false, createdWindow;
   const lostIDs = new Set();
   observePersonalTabCreation = tab => {
     if (sawCreation || !regular(tab)) identityLost = true;
@@ -890,26 +848,24 @@ async function openPersonalTarget(target, expires, creation, selectionBlock, han
       windowCreationEpoch === creation + 1 && lastCreatedWindow === createdWindow.id &&
       (!createdTab || (createdTab.id === id && createdTab.windowId === createdWindow.id));
     const settleUntil = Math.min(expires, Date.now() + 1400);
-    let id = returned?.id, attached = false, proof;
+    let id = returned?.id, proof;
     for (;;) {
       if (selectionBlock() || identityLost || windowCreationEpoch > creation + 1 ||
           (windowCreationEpoch === creation + 1 && lastCreatedWindow !== createdWindow.id)) return uncertain("postcheck_failed");
       id ??= createdTab?.id;
-      if (isID(id) && !attached) { initialLoad?.attach(id); attached = true; }
       const {window, tab, lost} = await candidate();
       if (lost || (tab && (!windowTab(tab, window) || (isID(id) && tab.id !== id)))) return uncertain("postcheck_failed");
       if (isID(id) && tab?.id === id && tab.active === true && window.focused === true && identifiable(id)) {
         const activation = tabActivationEpoch;
         const actual = httpURL(tab.url)?.href;
         const frame = await topDocument(id);
-        const redirected = initialLoad?.inspect(actual, frame?.documentId);
-        const allowed = actual === target || (redirected?.redirected && redirected.url === actual);
-        if (allowed && trustedDocument(frame, actual) && (tab.pendingUrl === undefined || httpURL(tab.pendingUrl)?.href === actual) &&
+        // Confirm the exact created document and handback even if its URL changed.
+        // The caller may report that address, but must not read it as the requested page.
+        if (actual && trustedDocument(frame, actual) && (tab.pendingUrl === undefined || httpURL(tab.pendingUrl)?.href === actual) &&
             await setupStatus() === "ok" && identifiable(id) && tabActivationEpoch === activation) {
-          proof = {activation, url: actual, documentId: frame.documentId, redirected: redirected?.redirected === true};
+          proof = {activation, url: actual, documentId: frame.documentId};
           break;
         }
-        if (actual && actual !== target && (!initialLoad || redirected?.failed)) return uncertain("postcheck_failed");
       }
       if (Date.now() + 100 >= settleUntil) return uncertain("postcheck_failed");
       await new Promise(resolve => setTimeout(resolve, 100));
@@ -925,27 +881,23 @@ async function openPersonalTarget(target, expires, creation, selectionBlock, han
     if (!window || !windowTab(tab, window) || tab.active !== true || httpURL(tab.url)?.href !== proof.url ||
         (tab.pendingUrl !== undefined && httpURL(tab.pendingUrl)?.href !== proof.url)) return uncertain("postcheck_failed");
     const frame = await topDocument(tab.id);
-    const navigation = initialLoad?.inspect(proof.url, frame?.documentId);
-    const track = navigation?.url === proof.url && navigation.documentId === proof.documentId;
     if (await setupStatus() !== "ok" || !identifiable(id) || tabs.has(tab.id) || lostIDs.has(tab.id) ||
         navigated.has(id) || navigated.has(tab.id) || tabActivationEpoch !== proof.activation ||
-        !trustedDocument(frame, proof.url) || frame.documentId !== proof.documentId || (proof.redirected && !track)) {
+        !trustedDocument(frame, proof.url) || frame.documentId !== proof.documentId) {
       return uncertain("postcheck_failed");
     }
     const description = describe(tab, httpURL(proof.url));
     if (!description) return uncertain("postcheck_failed");
     const entry = refs.get(description.ref);
     entry.personalReadDocument = proof.documentId;
-    if (track) { entry.initialLoad = initialLoad; entry.initialURL = target; keepLoad = true; }
     windowRefs.clear();
     windowSnapshotEpoch++;
     // The sole tab is active: do not give it a background cleanup token.
-    return {status: "safari_window_candidate", tab: description, created: true, ...(track ? {redirect_tracking: true} : {}),
+    return {status: "safari_window_candidate", tab: description, created: true,
       ...(trace ? {trace_stage: "packaged_candidate", trace_checks: 0} : {})};
   } catch (_) { return uncertain(stage); }
   finally {
     observePersonalTabCreation = observePersonalTabLoss = observePersonalNavigation = undefined;
-    if (!keepLoad) initialLoad?.stop();
   }
 }
 
@@ -1120,7 +1072,6 @@ function schedule(delay = liveImage() ? imagePollInterval : interval) {
 }
 
 function resetSelection() {
-  for (const entry of tabs.values()) entry.initialLoad?.stop();
   selectionEpoch++; windowSnapshotEpoch++; readPinQualified = false; bufferedImage = undefined; qualificationArm = undefined; refs.clear(); tabs.clear(); windowRefs.clear();
 }
 

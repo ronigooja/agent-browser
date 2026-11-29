@@ -6,7 +6,7 @@ import unittest
 from unittest.mock import patch
 
 from browser_backends import ChromeBackend, default_backends
-from browser_policy import url_key, url_mismatch
+from browser_policy import sanitized_url, url_key, url_mismatch
 from browser_service import BrowserService
 from server import MESSAGE_LIMIT, Server, serve
 
@@ -719,7 +719,7 @@ class ServerTest(unittest.TestCase):
 
     def test_read_follows_only_a_verified_redirect_in_a_new_tab(self):
         final = "https://destination.test/new"
-        for browser, backend in (("safari", self.safari), ("chrome", self.chrome)):
+        for browser, backend in (("chrome", self.chrome),):
             for verified in (False, True):
                 with self.subTest(browser=browser, verified=verified):
                     backend.tabs = []
@@ -742,41 +742,26 @@ class ServerTest(unittest.TestCase):
                     backend.opened["redirect_tracking"] = True
                     backend.pages = [{"status": "ok", "final_url": final, "text": "Example Domain"}] * 8
                     result = self.read(browser, url=url)
-                    self.assertEqual(backend.calls[-1][1], {"ref": tab()["ref"], "expected_url": final,
-                                                           "follow_redirects": True})
+                    redirect_args = {"follow_redirects": True} if browser == "chrome" else {}
+                    self.assertEqual(backend.calls[-1][1], {"ref": tab()["ref"], "expected_url": final, **redirect_args})
                     self.assertEqual((result["status"], result["final_url"]), ("ok", final))
                     self.assertNotIn("redirected", result)
 
-    def test_safari_diagnoses_cross_origin_change_without_relaxing_redirect_checks(self):
-        final = "https://destination.test/new?q=private#private"
-        for tracking in (False, True):
-            with self.subTest(tracking=tracking):
-                self.safari.created(url=final)
-                if tracking:
-                    self.safari.opened["redirect_tracking"] = True
-                self.safari.pages = [{"status": "target_changed", "final_url": final,
-                                      "redirect_reason": "request_identity_mismatch",
-                                      "redirect_trace": {"before": ["commit:matched"],
-                                                         "after": ["commit:matched", "redirect:other_frame"]}}]
-                output = self.read("safari")
-                self.assertEqual(output["status"], "target_changed")
-                self.assertEqual(output["mismatch_reason"], "origin_changed")
-                self.assertEqual(output["redirect_evidence"], "unverified" if tracking else "tracking_unavailable")
-                self.assertEqual(output.get("redirect_reason"), "request_identity_mismatch" if tracking else None)
-                self.assertEqual("redirect_trace" in output, tracking)
-                self.assertEqual(output["observed_url"], "https://destination.test/new?REDACTED#REDACTED")
-                self.assertNotIn("text", output)
-                self.assertEqual(bool(self.safari.pages), not tracking)
-
-    def test_safari_redirect_diagnostics_are_allowlisted_at_the_loading_deadline(self):
-        for reason in ("completion_pending", "https://example.test/?private"):
-            with self.subTest(reason=reason):
-                self.safari.created()
-                self.safari.opened["redirect_tracking"] = True
-                self.safari.pages = [{"status": "page_loading", "redirect_reason": reason}] * 40
-                output = self.read("safari")
-                self.assertEqual(output["status"], "page_loading")
-                self.assertEqual(output.get("redirect_reason"), reason if reason == "completion_pending" else None)
+    def test_safari_reports_changed_address_without_following_or_retrying(self):
+        cases = (("https://destination.test/new?q=private#private", "https://destination.test/new?REDACTED#REDACTED"),
+                 (ADDED, sanitized_url(ADDED)))
+        for final, safe in cases:
+            for changed_on_open in (False, True):
+                with self.subTest(final=final, changed_on_open=changed_on_open):
+                    self.safari.calls.clear()
+                    self.safari.created(url=final if changed_on_open else URL)
+                    self.safari.opened["redirect_tracking"] = True  # An older extension cannot opt in.
+                    self.safari.pages = [{"status": "ok", "final_url": final, "text": "Do not return", "redirected": True}]
+                    output = self.read("safari", url_policy="allow_added_query")
+                    self.assertEqual((output["status"], output["observed_url"]), ("target_changed", safe))
+                    self.assertTrue({"text", "redirected", "retry_url_policy", "resume_token"}.isdisjoint(output))
+                    reads = [payload for op, payload, _ in self.safari.calls if op == "read"]
+                    self.assertEqual(reads, [] if changed_on_open else [{"ref": tab()["ref"], "expected_url": URL}])
 
     def test_chrome_setup_adapter_stages_without_launching_and_does_not_pollute_stdout(self):
         class Bridge:

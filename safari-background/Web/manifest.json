@@ -2,9 +2,9 @@
   "manifest_version": 2,
   "name": "Agent Browser",
   "description": "Local tab and page operations in an explicitly selected macOS Safari profile.",
-  "version": "0.5.13",
+  "version": "0.5.14",
   "content_security_policy": "script-src 'self' 'unsafe-eval'; object-src 'none'",
-  "permissions": ["nativeMessaging", "storage", "scripting", "webNavigation", "webRequest", "http://*/*", "https://*/*"],
+  "permissions": ["nativeMessaging", "storage", "scripting", "webNavigation", "http://*/*", "https://*/*"],
   "background": {"scripts": ["read-page.js", "background.js"], "persistent": true},
   "browser_action": {"default_title": "Agent Browser", "default_popup": "setup.html"}
 }

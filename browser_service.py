@@ -42,18 +42,6 @@ CHROME_READ_GUARDS = frozenset(("initial_navigation_unavailable", "initial_navig
                                 "document_identity_changed", "tab_state_changed", "injection_document_unverified",
                                 "injected_url_changed", "injection_result_unverified"))
 CHROME_NAVIGATION_EVENTS = ("onBeforeNavigate", "onCommitted", "onHistoryStateUpdated", "onReferenceFragmentUpdated")
-SAFARI_REDIRECT_REASONS = frozenset((
-    "commit_rejected", "request_start_rejected", "request_start_missing", "event_after_completion",
-    "request_identity_mismatch", "redirect_event_rejected", "completion_url_mismatch", "completion_document_mismatch",
-    "request_error", "event_buffer_exhausted", "commit_pending", "completion_pending", "tab_document_pending",
-    "redirect_destination_mismatch", "redirect_not_observed", "tab_url_mismatch", "committed_document_mismatch",
-    "tracking_expired", "tracking_anchor_unavailable", "tracked_tab_unavailable", "pinned_destination_mismatch",
-))
-SAFARI_REDIRECT_EVENTS = frozenset(
-    f"{kind}:{match}" for kind in ("start", "redirect", "done", "error", "commit",
-                                  "control_start", "control_redirect", "control_done", "control_error")
-    for match in ("invalid_tab", "unbound", "other_tab", "other_frame", "matched")
-) | {"control:registered", "control:registration_failed"}
 PAGE_MESSAGES = {
     "login_required": "Complete sign-in in the browser yourself. Then open the intended page and use session_tab.",
     "verification_required": "Complete human verification in the browser yourself, then retry the same read.",
@@ -95,24 +83,14 @@ def mismatch(browser, reason, observed=None, **diagnostics):
     return result("target_changed", browser, "The target tab or document URL did not match. No page content was returned.", **fields)
 
 
-def safari_redirect_diagnostics(browser, page, redirect_tracking):
-    if browser != "safari" or not redirect_tracking:
-        return {}
-    reason = page.get("redirect_reason")
-    fields = {"redirect_reason": reason} if isinstance(reason, str) and reason in SAFARI_REDIRECT_REASONS else {}
-    trace = page.get("redirect_trace")
-    if (isinstance(trace, dict) and set(trace) == {"before", "after"}
-            and all(isinstance(events, list) and len(events) <= 24
-                    and all(isinstance(event, str) and event in SAFARI_REDIRECT_EVENTS for event in events)
-                    for events in trace.values()) and trace["after"][:len(trace["before"])] == trace["before"]):
-        fields["redirect_trace"] = trace
-    return fields
+def safari_observed_address(reason, observed):
+    return result("target_changed", "safari", "Safari reported a different address. No page content was returned.",
+                  mismatch_reason=reason, observed_url=sanitized_url(observed))
 
 
-def read_mismatch(browser, page, reason, observed, expected, *, redirect_tracking=False):
+def read_mismatch(browser, page, reason, observed, expected):
     if browser != "chrome":
-        diagnostics = {"redirect_evidence": "unverified"} if redirect_tracking else {}
-        return mismatch(browser, reason, observed, **diagnostics, **safari_redirect_diagnostics(browser, page, redirect_tracking))
+        return mismatch(browser, reason, observed)
     guard = page.get("read_guard")
     diagnostics = {"read_guard": guard} if isinstance(guard, str) and guard in CHROME_READ_GUARDS else {}
     events = page.get("navigation_events")
@@ -437,7 +415,7 @@ class BrowserService:
                 if any(existing.ref == tab.ref for existing in tabs):
                     return mismatch(browser, "created_tab_already_present")
                 created = True
-                redirect_tracking = opened.get("redirect_tracking") is True
+                redirect_tracking = browser == "chrome" and opened.get("redirect_tracking") is True
                 fields["tab_disposition"] = "created"
                 marker = opened.get("ownership")
                 if isinstance(marker, str) and 0 < len(marker) <= 4096:
@@ -446,10 +424,10 @@ class BrowserService:
                         fields["cleanup_token"] = token
                 if "cleanup_token" not in fields:
                     fields["cleanup_note"] = "The created tab cannot be safely closed automatically; leave it open."
-                reason = url_mismatch(tab.url, expected, policy)
+                reason = url_mismatch(tab.url, expected, "exact" if browser == "safari" else policy)
                 if reason and not redirect_tracking:
-                    diagnostics = {"redirect_evidence": "tracking_unavailable"} if browser == "safari" else {}
-                    return mismatch(browser, reason, tab.url, **diagnostics)
+                    return (safari_observed_address(reason, tab.url) if browser == "safari"
+                            else mismatch(browser, reason, tab.url))
         return self.read_tab(args, browser, url, expected, policy, tab, created, candidate is not None, redirect_tracking)
 
     def read_tab(self, args, browser, url, expected, policy, tab, created, confirmed, redirect_tracking=False):
@@ -461,22 +439,23 @@ class BrowserService:
         passive_deadline = None
         settled = latest = None
         deadline = content_deadline
+        safari_created = browser == "safari" and created
         while True:
             page = self.request(browser, "read", payload, min(REQUEST_TIMEOUT, max(0.001, deadline - self.clock())))
             status = page["status"]
             observed = page.get("final_url", page.get("document_url"))
             verified_redirect = redirect_tracking and page.get("redirected") is True and sanitized_url(observed) is not None
             if not verified_redirect and observed is not None and observed != payload["expected_url"]:
-                reason = url_mismatch(observed, expected, policy)
+                reason = url_mismatch(observed, expected, "exact" if safari_created else policy)
                 if reason and not (status == "target_changed" and created and observed in ("", "about:blank")):
-                    return read_mismatch(browser, page, reason, observed, payload["expected_url"],
-                                         redirect_tracking=redirect_tracking)
+                    if safari_created and sanitized_url(observed):
+                        return safari_observed_address(reason, observed)
+                    return read_mismatch(browser, page, reason, observed, payload["expected_url"])
                 if status != "target_changed":
                     return read_mismatch(browser, page, "document_url_changed", observed, payload["expected_url"])
             if status == "target_changed":
                 if redirect_tracking or confirmed or self.clock() >= content_deadline:
-                    return read_mismatch(browser, page, "document_url_changed", observed, payload["expected_url"],
-                                         redirect_tracking=redirect_tracking)
+                    return read_mismatch(browser, page, "document_url_changed", observed, payload["expected_url"])
                 # Renew the exact document guard only on the same transport ref. A newly
                 # created tab can temporarily have a blank document while loading.
                 tabs, failure = self.find(browser, url)
@@ -485,7 +464,9 @@ class BrowserService:
                 current = next((item for item in tabs if item.ref == tab.ref), None)
                 if current is None:
                     return mismatch(browser, "tab_not_found")
-                if reason := url_mismatch(current.url, expected, policy):
+                if reason := url_mismatch(current.url, expected, "exact" if safari_created else policy):
+                    if safari_created:
+                        return safari_observed_address(reason, current.url)
                     return mismatch(browser, reason, current.url)
                 if current.url == payload["expected_url"] and not (created and observed in ("", "about:blank")):
                     return read_mismatch(browser, page, "document_url_changed", observed, payload["expected_url"])
@@ -501,8 +482,7 @@ class BrowserService:
                         return result(status, browser, PAGE_MESSAGES[status])
                     deadline, interval = content_deadline, 0.25
                 else:
-                    final = result("ok", browser, **fields, **({"redirected": True} if verified_redirect else {}),
-                                   **safari_redirect_diagnostics(browser, page, redirect_tracking))
+                    final = result("ok", browser, **fields, **({"redirected": True} if verified_redirect else {}))
                     if not created or "wait_for_selector" in args:
                         return final
                     # A page this read just created may still be rendering. Without a selector to wait for,
@@ -532,11 +512,11 @@ class BrowserService:
                     return latest
                 if status == "target_changed":
                     return read_mismatch(browser, page, "document_url_changed", observed, payload["expected_url"])
-                return result(status, browser, PAGE_MESSAGES[status], **safari_redirect_diagnostics(browser, page, redirect_tracking))
+                return result(status, browser, PAGE_MESSAGES[status])
             self.sleep(min(interval, remaining))
             if self.clock() >= deadline:
                 if latest is not None and status == "ok":
                     return latest
                 if status == "target_changed":
                     return read_mismatch(browser, page, "document_url_changed", observed, payload["expected_url"])
-                return result(status, browser, PAGE_MESSAGES[status], **safari_redirect_diagnostics(browser, page, redirect_tracking))
+                return result(status, browser, PAGE_MESSAGES[status])

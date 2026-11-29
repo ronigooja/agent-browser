@@ -311,9 +311,8 @@ function readPage(options) {
 
 var agentBrowserPageOperation = readPage;
 // Observe only a bounded tab-creation attempt and its initial main-frame load.
-function createRedirectObserver(api, parseURL, traceEnabled = () => false, controlURLs = []) {
+function createRedirectObserver(api, parseURL) {
   const attempts = new Set();
-  const traces = new Set();
   const statuses = new Set([301, 302, 303, 307, 308]);
   const events = [api.webRequest?.onBeforeRequest, api.webRequest?.onBeforeRedirect,
     api.webRequest?.onCompleted, api.webRequest?.onErrorOccurred, api.webNavigation?.onCommitted];
@@ -325,108 +324,72 @@ function createRedirectObserver(api, parseURL, traceEnabled = () => false, contr
     return url.href;
   };
   const dispatch = (kind, event) => {
-    const validTab = Number.isSafeInteger(event.tabId) && event.tabId >= 0;
-    for (const trace of traces) trace.record(kind, event, validTab);
-    if (event.frameId !== 0 || !validTab) return;
+    if (event.frameId !== 0 || !Number.isSafeInteger(event.tabId) || event.tabId < 0) return;
     for (const attempt of attempts) attempt.event(kind, event);
   };
-  const kinds = ["start", "redirect", "done", "error", "commit"];
   const filter = {urls: ["http://*/*", "https://*/*"], types: ["main_frame"]};
   try {
-    for (const [index, kind] of kinds.entries()) {
+    for (const [index, kind] of ["start", "redirect", "done", "error", "commit"].entries()) {
       const callback = event => dispatch(kind, event);
       if (index < 4) events[index].addListener(callback, filter);
       else events[index].addListener(callback);
     }
   } catch (_) { return () => null; }
 
-  // Compare against a fixture-only listener without a browser-side type filter.
-  // These callbacks never feed the acceptance state machine.
-  let controlStatus;
-  if (controlURLs.length) {
-    try {
-      for (const [index, kind] of kinds.slice(0, 4).entries()) {
-        events[index].addListener(event => {
-          if (event.type !== "main_frame") return;
-          const url = networkURL(event.url);
-          if (!url) return;
-          const validTab = Number.isSafeInteger(event.tabId) && event.tabId >= 0;
-          for (const trace of traces) trace.control(`control_${kind}`, event, url, validTab);
-        }, {urls: controlURLs});
-      }
-      controlStatus = "control:registered";
-    } catch (_) { controlStatus = "control:registration_failed"; }
-  }
-
   return original => {
     if (attempts.size >= 8) return null;
     const source = networkURL(original);
-    let destination = source, request, commit, completionDocument, completed = false, hops = 0, failure, id;
+    let destination = source, request, commit, completionDocument, completed = false, hops = 0, failed = false, id;
     const pending = [];
-    const trace = traces.size < 8 && traceEnabled(original) ? (controlStatus ? [controlStatus] : []) : null;
     const stop = () => { attempts.delete(attempt); clearTimeout(timer); pending.length = 0; };
     function apply(kind, event) {
       const url = networkURL(event.url);
       if (kind === "commit") {
-        if (commit || !url || typeof event.documentId !== "string" || event.transitionQualifiers?.includes("client_redirect")) failure = "commit_rejected";
+        if (commit || !url || typeof event.documentId !== "string" || event.transitionQualifiers?.includes("client_redirect")) failed = true;
         else commit = {url, href: parseURL(event.url).href, documentId: event.documentId};
       } else if (kind === "start") {
         if (typeof event.requestId !== "string" || !event.requestId || !url || completed ||
-            (request === undefined ? url !== source || !!commit : event.requestId !== request || (url !== destination && url !== source))) failure = "request_start_rejected";
+            (request === undefined ? url !== source || !!commit : event.requestId !== request || (url !== destination && url !== source))) failed = true;
         else request = event.requestId;
       } else if (!request || event.requestId !== request || completed) {
-        failure = !request ? "request_start_missing" : completed ? "event_after_completion" : "request_identity_mismatch";
+        failed = true;
       } else if (kind === "redirect") {
         const target = networkURL(event.redirectUrl);
         // WebKit reports the original request URL; Chromium reports the current hop.
-        if (commit || !statuses.has(event.statusCode) || (url !== destination && url !== source) || !target || ++hops > 16) failure = "redirect_event_rejected";
+        if (commit || !statuses.has(event.statusCode) || (url !== destination && url !== source) || !target || ++hops > 16) failed = true;
         else destination = target;
       } else if (kind === "done") {
-        if (url !== destination && url !== source) failure = "completion_url_mismatch";
-        else if (event.documentId && commit && event.documentId !== commit.documentId) failure = "completion_document_mismatch";
+        if (url !== destination && url !== source) failed = true;
+        else if (event.documentId && commit && event.documentId !== commit.documentId) failed = true;
         else { completed = true; completionDocument = event.documentId; }
-      } else failure = "request_error";
+      } else failed = true;
     }
     const attempt = {
       event(kind, event) {
-        if (failure) return;
+        if (failed) return;
         if (id !== undefined) { if (event.tabId === id) apply(kind, event); }
         else if (pending.length < 64) pending.push([kind, event]);
-        else failure = "event_buffer_exhausted";
-        if (failure) stop();
+        else failed = true;
+        if (failed) stop();
       },
       attach(tabId) {
         id = tabId;
-        for (const [kind, event] of pending) if (!failure && event.tabId === id) apply(kind, event);
+        for (const [kind, event] of pending) if (!failed && event.tabId === id) apply(kind, event);
         pending.length = 0;
-        if (failure) stop();
+        if (failed) stop();
       },
       inspect(tabURL, documentId) {
-        if (failure) return {failed: true, reason: failure};
-        if (!commit || (hops && !completed) || !tabURL || !documentId) return {pending: true,
-          reason: !commit ? "commit_pending" : hops && !completed ? "completion_pending" : "tab_document_pending"};
-        if (commit.url !== destination || (!hops && commit.href !== original)) return {failed: true,
-          reason: hops ? "redirect_destination_mismatch" : "redirect_not_observed"};
-        if (commit.href !== tabURL) return {failed: true, reason: "tab_url_mismatch"};
-        if (commit.documentId !== documentId) return {failed: true, reason: "committed_document_mismatch"};
-        if (completionDocument && completionDocument !== documentId) return {failed: true, reason: "completion_document_mismatch"};
+        if (failed) return {failed: true};
+        if (!commit || (hops && !completed) || !tabURL || !documentId) return {pending: true};
+        if (commit.url !== destination || commit.href !== tabURL || commit.documentId !== documentId ||
+            (completionDocument && completionDocument !== documentId) || (!hops && commit.href !== original)) {
+          return {failed: true};
+        }
         return {url: commit.href, redirected: hops > 0, documentId: commit.documentId};
       },
-      record(kind, event, validTab) {
-        if (trace.length < 24) trace.push(`${kind}:${!validTab ? "invalid_tab" : event.frameId !== 0 ? "other_frame" :
-          id === undefined ? "unbound" : event.tabId !== id ? "other_tab" : "matched"}`);
-      },
-      control(kind, event, url, validTab) {
-        if (url === source) attempt.record(kind, event, validTab);
-      },
-      traceSnapshot() { return trace?.slice(); },
       stop,
     };
-    if (trace) {
-      traces.add(attempt);
-      setTimeout(() => traces.delete(attempt), 5000);
-    }
-    const timer = setTimeout(() => { failure = "tracking_expired"; stop(); }, 650000);
+    const timer = setTimeout(() => { failed = true; stop(); }, 650000);
     attempts.add(attempt);
     return attempt;
   };

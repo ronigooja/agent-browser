@@ -2,7 +2,7 @@
 
 `agent_browser` is a local stdio MCP server for reading and operating on pages in the user's real Chrome or Safari profile. Both backends require their extension. There is no Apple Events backend, standalone CLI, or automatic foreground fallback. Chrome needs version 120 or later.
 
-Public background reads follow verified HTTP redirects in newly created tabs and return the final URL. Reused tabs, client-side navigation, and undocumented URL changes do not get this exception.
+Chrome public background reads follow verified HTTP redirects in newly created tabs. Safari reports a changed address without returning its content or re-reading it. Reused tabs never qualify for automatic redirect following.
 
 ## Register the server
 

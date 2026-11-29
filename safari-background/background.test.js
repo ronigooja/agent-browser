@@ -606,7 +606,7 @@ test("Personal opens the exact requested URL once and returns the pinned tab aft
 });
 
 test("Personal rejects unverified navigation or identity changes rather than reopening", async () => {
-  for (const qualificationEvent of ["redirect", "other_window", "pending"]) {
+  for (const qualificationEvent of ["other_window", "pending"]) {
     const b = await harness({personal: true, qualificationEvent});
     assert.equal((await b.restorePersonal("https://requested.test/")).status, "safari_window_unconfirmed");
     assert.equal(b.counters().creates, 0);
@@ -639,17 +639,17 @@ test("Personal rebinds silently renumbered IDs only when Safari reports the same
   }
 });
 
-test("Personal preserves confirmed HTTP redirect evidence for the same document", async () => {
+test("Personal verifies handback for a changed address without reading the destination", async () => {
   const source = "http://requested.test/start", final = "https://destination.test/final";
   const b = await harness({personal: true, createdRedirect: final});
   const candidate = await b.restorePersonal(source);
   assert.equal(candidate.status, "safari_window_candidate");
-  assert.equal(candidate.redirect_tracking, true);
+  assert.equal(candidate.redirect_tracking, undefined);
   assert.equal(candidate.tab.url, final);
-  const result = await b.call("read", {ref: candidate.tab.ref, expected_url: source, follow_redirects: true});
-  assert.equal(result.status, "ok");
+  const result = await b.call("read", {ref: candidate.tab.ref, expected_url: source});
+  assert.equal(result.status, "target_changed");
   assert.equal(result.final_url, final);
-  assert.equal(result.redirected, true);
+  assert.equal(result.text, undefined);
 });
 
 test("Personal requires the connected profile, the target payload and an unfiltered zero-window snapshot", async () => {
@@ -718,16 +718,16 @@ test("explicit JavaScript runs asynchronously in the extension background", asyn
   assert.equal((await unpermitted.call("run_background_js", {source: "return 1;"})).status, "site_access_required");
 });
 
-test("reads a verified initial 302 in the tab Safari just created", async () => {
+test("reports a changed address without reading it in the tab Safari just created", async () => {
   const source = "http://source.test/old", final = "https://destination.test/new";
   const browser = await harness({windows: windowWithTab(), createdRedirect: final});
   const snapshot = await browser.call("window_snapshot", {});
   const opened = await browser.call("open", {url: source, window_ref: snapshot.windows[0].ref});
-  assert.equal(opened.redirect_tracking, true);
-  const observed = await browser.call("read", {ref: opened.tab.ref, expected_url: source, follow_redirects: true});
-  assert.equal(observed.status, "ok");
+  assert.equal(opened.redirect_tracking, undefined);
+  const observed = await browser.call("read", {ref: opened.tab.ref, expected_url: source});
+  assert.equal(observed.status, "target_changed");
   assert.equal(observed.final_url, final);
-  assert.equal(observed.redirected, true);
+  assert.equal(observed.text, undefined);
 });
 
 test("does not create a window and only closes a newly owned inactive tab once", async () => {
