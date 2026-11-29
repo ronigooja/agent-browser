@@ -40,6 +40,7 @@ CHROME_READ_GUARDS = frozenset(("initial_navigation_unavailable", "initial_navig
                                 "tab_url_changed", "tab_unavailable", "frame_url_changed", "frame_unavailable",
                                 "document_identity_changed", "tab_state_changed", "injection_document_unverified",
                                 "injected_url_changed", "injection_result_unverified"))
+CHROME_NAVIGATION_EVENTS = ("onBeforeNavigate", "onCommitted", "onHistoryStateUpdated", "onReferenceFragmentUpdated")
 PAGE_MESSAGES = {
     "login_required": "Complete sign-in in the browser yourself. Then open the intended page and use session_tab.",
     "verification_required": "Complete human verification in the browser yourself, then retry the same read.",
@@ -86,6 +87,11 @@ def read_mismatch(browser, page, reason, observed, expected):
         return mismatch(browser, reason, observed)
     guard = page.get("read_guard")
     diagnostics = {"read_guard": guard} if isinstance(guard, str) and guard in CHROME_READ_GUARDS else {}
+    events = page.get("navigation_events")
+    if guard == "tab_state_changed" and isinstance(events, list):
+        names = [name for name in CHROME_NAVIGATION_EVENTS if name in events]
+        if names:
+            diagnostics["navigation_events"] = names
     try:
         actual, wanted = url_key(observed), url_key(expected)
         diagnostics["url_differences"] = [name for name, left, right in (

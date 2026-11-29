@@ -228,6 +228,18 @@ class ServerTest(unittest.TestCase):
         self.chrome.pages = [{"status": "target_changed", "final_url": URL, "read_guard": "untrusted secret"}]
         self.assertNotIn("read_guard", self.read())
 
+    def test_chrome_navigation_events_are_allowlisted_and_only_for_tab_state_changes(self):
+        page = {"status": "target_changed", "final_url": URL, "read_guard": "tab_state_changed",
+                "navigation_events": ["secret", "onHistoryStateUpdated", "onCommitted", 7]}
+        self.chrome.pages = [page]
+        self.assertEqual(self.read()["navigation_events"], ["onCommitted", "onHistoryStateUpdated"])
+        self.chrome.pages = [{**page, "read_guard": "frame_url_changed"}]
+        self.assertNotIn("navigation_events", self.read())
+        self.chrome.pages = [{**page, "navigation_events": ["secret"]}]
+        self.assertNotIn("navigation_events", self.read())
+        self.chrome.pages = [{**page, "navigation_events": "onCommitted"}]
+        self.assertNotIn("navigation_events", self.read())
+
     def test_safari_public_read_restores_once_and_opens_only_in_verified_personal_window(self):
         for focus in ("restored", "already_safari", "unchanged"):
             with self.subTest(focus=focus):

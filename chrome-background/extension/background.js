@@ -35,6 +35,8 @@ function observedURL(tab) {
   return httpURL(tab.pendingUrl ?? tab.url);
 }
 
+const navigationEventNames = new Set(["onBeforeNavigate", "onCommitted", "onHistoryStateUpdated", "onReferenceFragmentUpdated"]);
+
 function stateFor(connection) {
   const generation = crypto.randomUUID();
   const refs = new Map();
@@ -134,9 +136,15 @@ function stateFor(connection) {
       }
       refs.delete(id);
     },
-    navigated(id) {
+    navigated(id, name) {
       const entry = refs.get(id);
-      if (entry) entry.navigation++;
+      if (!entry) return;
+      entry.navigation++;
+      // Diagnostic only: fixed event names, newest 16.
+      if (navigationEventNames.has(name)) {
+        (entry.navigationEvents ??= []).push([entry.navigation, name]);
+        if (entry.navigationEvents.length > 16) entry.navigationEvents.shift();
+      }
     },
   };
 }
@@ -158,8 +166,14 @@ function changed(url) {
   return { status: "target_changed", ...(url ? { final_url: url.href } : {}) };
 }
 
-function readChanged(reason, url) {
-  return { ...changed(url), read_guard: reason };
+function readChanged(reason, url, extra = {}) {
+  return { ...changed(url), read_guard: reason, ...extra };
+}
+
+// Names of navigation events seen on the entry after `since`; diagnostic only.
+function navigationSince(entry, since) {
+  const names = [...new Set((entry?.navigationEvents ?? []).filter(([count]) => count > since).map(([, name]) => name))];
+  return names.length ? { navigation_events: names } : {};
 }
 
 function boundary(tab, expected) {
@@ -211,7 +225,8 @@ async function guardedRead(state, data, expires) {
   if (!activeDocument(frame, expected)) return { status: "read_unavailable", final_url: expected };
   if (!state.active() || state.tab(data.ref) !== entry || entry.navigation !== navigation ||
       (initialDocument && frame.documentId !== initialDocument)) return readChanged(
-    initialDocument && frame.documentId !== initialDocument ? "document_identity_changed" : "tab_state_changed");
+    initialDocument && frame.documentId !== initialDocument ? "document_identity_changed" : "tab_state_changed",
+    undefined, navigationSince(entry, navigation));
   if (data.follow_redirects && entry.initialLoad.inspect(httpURL(before.url)?.href, frame.documentId).url !== expected) return readChanged("initial_navigation_unverified");
   if (Date.now() >= expires) return { status: "timeout" };
 
@@ -237,7 +252,8 @@ async function guardedRead(state, data, expires) {
   if (!state.active() || state.tab(data.ref) !== entry || entry.navigation !== navigation || !activeDocument(postFrame, expected) ||
       postFrame.documentId !== frame.documentId) return readChanged(
     !postFrame ? "frame_unavailable" : postFrame.documentId !== frame.documentId ? "document_identity_changed" :
-      postFrame.url !== expected ? "frame_url_changed" : "tab_state_changed", httpURL(postFrame?.url));
+      postFrame.url !== expected ? "frame_url_changed" : "tab_state_changed", httpURL(postFrame?.url),
+    navigationSince(entry, navigation));
   if (Date.now() >= expires) return { status: "timeout" };
   if (!results) return { status: "read_unavailable", final_url: expected };
   const probe = results[0]?.result;
@@ -767,8 +783,8 @@ chrome.tabs.onUpdated.addListener((tabId, change) => {
 chrome.windows.onFocusChanged.addListener(windowId => changedTab("focus", windowId));
 chrome.windows.onCreated?.addListener(window => observeEvent("window_created", window.id));
 chrome.windows.onRemoved?.addListener(windowId => observeEvent("window_removed", windowId));
-for (const name of ["onBeforeNavigate", "onCommitted", "onHistoryStateUpdated", "onReferenceFragmentUpdated"]) {
-  chrome.webNavigation?.[name]?.addListener(({tabId, frameId}) => { if (frameId === 0) navigateTab(tabId); });
+for (const name of navigationEventNames) {
+  chrome.webNavigation?.[name]?.addListener(({tabId, frameId}) => { if (frameId === 0) navigateTab(tabId, name); });
 }
 
 function connect() {

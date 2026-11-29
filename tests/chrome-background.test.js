@@ -614,7 +614,8 @@ test("read pins the shared isolated function to the observed main document", asy
   browser.duringInjection(() => browser.frame({ documentId: "document-two" }));
   assert.deepEqual(await browser.request("read", args), { status: "target_changed", final_url: browser.url, read_guard: "document_identity_changed" });
   browser.duringInjection(() => browser.events.history({ tabId: 1, frameId: 0 }));
-  assert.deepEqual(await browser.request("read", args), { status: "target_changed", final_url: browser.url, read_guard: "tab_state_changed" });
+  assert.deepEqual(await browser.request("read", args), { status: "target_changed", final_url: browser.url, read_guard: "tab_state_changed",
+    navigation_events: ["onHistoryStateUpdated"] });
   browser.frame({ documentId: undefined });
   assert.equal((await browser.request("read", args)).status, "read_unavailable");
   assert.equal(browser.calls.execute.length, 3);
