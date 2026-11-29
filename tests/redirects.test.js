@@ -6,7 +6,7 @@ const {createRedirectObserver} = require("../extension/shared/read-page.js");
 
 const source = "http://example.test/old", intermediate = "https://example.test/step", final = "https://other.test/new";
 
-function observer() {
+function observer(trace = false) {
   const emit = {};
   const event = name => ({addListener: listener => { emit[name] = details => listener({frameId: 0, tabId: 7,
     url: source, requestId: "a", ...details}); }});
@@ -15,9 +15,25 @@ function observer() {
   const attempt = createRedirectObserver(api, value => {
     try { const url = new URL(value); return /^https?:$/.test(url.protocol) && !url.username && !url.password ? url : null; }
     catch (_) { return null; }
-  })(source);
+  }, () => trace)(source);
   return {emit, attempt};
 }
+
+test("diagnostics see filtered and late events without changing the first rejection", t => {
+  const {emit, attempt} = observer(true);
+  t.after(() => attempt.stop());
+  emit.start({});
+  attempt.attach(7);
+  emit.redirect({frameId: 5, statusCode: 302, redirectUrl: final});
+  emit.commit({url: final, documentId: "initial"});
+  const first = attempt.inspect(final, "initial");
+  const before = attempt.traceSnapshot();
+  emit.redirect({statusCode: 302, redirectUrl: final});
+  assert.deepEqual(first, {failed: true, reason: "redirect_not_observed"});
+  assert.deepEqual(before, ["start:unbound", "redirect:other_frame", "commit:matched"]);
+  assert.deepEqual(attempt.traceSnapshot(), [...before, "redirect:matched"]);
+  assert.equal(attempt.inspect(final, "initial").reason, "redirect_event_rejected");
+});
 
 test("correlates chained 301/302 events in a newly created tab, even before the create reply", t => {
   for (const webkit of [false, true]) {

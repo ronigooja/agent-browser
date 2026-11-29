@@ -2,7 +2,9 @@
 
 const app = "com.ronigooja.agentbrowser.safaribackground";
 const instance = crypto.randomUUID();
-const observeRedirect = createRedirectObserver(browser, httpURL);
+// Event-order diagnostics are limited to local test pages.
+const observeRedirect = createRedirectObserver(browser, httpURL, url =>
+  ["127.0.0.1", "localhost", "[::1]"].includes(httpURL(url)?.hostname));
 const origins = ["http://*/*", "https://*/*"];
 const uuid = /^[\da-f]{8}(?:-[\da-f]{4}){3}-[\da-f]{12}$/i;
 const defaultProfile = "00000000-0000-0000-0000-000000000001";
@@ -535,7 +537,14 @@ async function read(data, expires) {
     const frame = await topDocument(entry.id);
     const evidence = entry.initialLoad.inspect(httpURL(current.url)?.href, frame?.documentId);
     if (evidence.pending) return {status: "page_loading", redirect_reason: evidence.reason};
-    if (evidence.failed) return redirectChanged(evidence.reason, observed(current));
+    if (evidence.failed) {
+      const reply = redirectChanged(evidence.reason, observed(current));
+      const before = entry.initialLoad.traceSnapshot();
+      if (!before) return reply;
+      const budget = Math.min(500, expires - Date.now() - 100);
+      if (budget > 0) await new Promise(resolve => setTimeout(resolve, budget));
+      return {...reply, redirect_trace: {before, after: entry.initialLoad.traceSnapshot()}};
+    }
     data = {...data, expected_url: evidence.url};
     redirected = evidence.redirected;
   }
@@ -558,7 +567,9 @@ async function read(data, expires) {
     const evidence = entry.initialLoad.inspect(httpURL(post.tab.url)?.href, frame.documentId);
     if (evidence.url !== expected) return redirectChanged(evidence.reason ?? "pinned_destination_mismatch");
   }
-  return {...result, final_url: expected, ...(redirected ? {redirected: true} : {})};
+  const trace = entry?.initialLoad.traceSnapshot();
+  return {...result, final_url: expected, ...(redirected ? {redirected: true} : {}),
+    ...(trace ? {redirect_trace: {before: trace, after: trace}} : {})};
 }
 
 async function find({url, include_private}, expires) {

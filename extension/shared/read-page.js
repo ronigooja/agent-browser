@@ -311,8 +311,9 @@ function readPage(options) {
 
 var agentBrowserPageOperation = readPage;
 // Observe only a bounded tab-creation attempt and its initial main-frame load.
-function createRedirectObserver(api, parseURL) {
+function createRedirectObserver(api, parseURL, traceEnabled = () => false) {
   const attempts = new Set();
+  const traces = new Set();
   const statuses = new Set([301, 302, 303, 307, 308]);
   const events = [api.webRequest?.onBeforeRequest, api.webRequest?.onBeforeRedirect,
     api.webRequest?.onCompleted, api.webRequest?.onErrorOccurred, api.webNavigation?.onCommitted];
@@ -324,7 +325,9 @@ function createRedirectObserver(api, parseURL) {
     return url.href;
   };
   const dispatch = (kind, event) => {
-    if (event.frameId !== 0 || !Number.isSafeInteger(event.tabId) || event.tabId < 0) return;
+    const validTab = Number.isSafeInteger(event.tabId) && event.tabId >= 0;
+    for (const trace of traces) trace.record(kind, event, validTab);
+    if (event.frameId !== 0 || !validTab) return;
     for (const attempt of attempts) attempt.event(kind, event);
   };
   const filter = {urls: ["http://*/*", "https://*/*"], types: ["main_frame"]};
@@ -341,6 +344,7 @@ function createRedirectObserver(api, parseURL) {
     const source = networkURL(original);
     let destination = source, request, commit, completionDocument, completed = false, hops = 0, failure, id;
     const pending = [];
+    const trace = traces.size < 8 && traceEnabled(original) ? [] : null;
     const stop = () => { attempts.delete(attempt); clearTimeout(timer); pending.length = 0; };
     function apply(kind, event) {
       const url = networkURL(event.url);
@@ -389,8 +393,17 @@ function createRedirectObserver(api, parseURL) {
         if (completionDocument && completionDocument !== documentId) return {failed: true, reason: "completion_document_mismatch"};
         return {url: commit.href, redirected: hops > 0, documentId: commit.documentId};
       },
+      record(kind, event, validTab) {
+        if (trace.length < 24) trace.push(`${kind}:${!validTab ? "invalid_tab" : event.frameId !== 0 ? "other_frame" :
+          id === undefined ? "unbound" : event.tabId !== id ? "other_tab" : "matched"}`);
+      },
+      traceSnapshot() { return trace?.slice(); },
       stop,
     };
+    if (trace) {
+      traces.add(attempt);
+      setTimeout(() => traces.delete(attempt), 5000);
+    }
     const timer = setTimeout(() => { failure = "tracking_expired"; stop(); }, 650000);
     attempts.add(attempt);
     return attempt;

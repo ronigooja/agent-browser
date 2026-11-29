@@ -49,6 +49,8 @@ SAFARI_REDIRECT_REASONS = frozenset((
     "redirect_destination_mismatch", "redirect_not_observed", "tab_url_mismatch", "committed_document_mismatch",
     "tracking_expired", "tracking_anchor_unavailable", "tracked_tab_unavailable", "pinned_destination_mismatch",
 ))
+SAFARI_REDIRECT_EVENTS = frozenset(f"{kind}:{match}" for kind in ("start", "redirect", "done", "error", "commit")
+                                  for match in ("invalid_tab", "unbound", "other_tab", "other_frame", "matched"))
 PAGE_MESSAGES = {
     "login_required": "Complete sign-in in the browser yourself. Then open the intended page and use session_tab.",
     "verification_required": "Complete human verification in the browser yourself, then retry the same read.",
@@ -94,7 +96,14 @@ def safari_redirect_diagnostics(browser, page, redirect_tracking):
     if browser != "safari" or not redirect_tracking:
         return {}
     reason = page.get("redirect_reason")
-    return {"redirect_reason": reason} if isinstance(reason, str) and reason in SAFARI_REDIRECT_REASONS else {}
+    fields = {"redirect_reason": reason} if isinstance(reason, str) and reason in SAFARI_REDIRECT_REASONS else {}
+    trace = page.get("redirect_trace")
+    if (isinstance(trace, dict) and set(trace) == {"before", "after"}
+            and all(isinstance(events, list) and len(events) <= 24
+                    and all(isinstance(event, str) and event in SAFARI_REDIRECT_EVENTS for event in events)
+                    for events in trace.values()) and trace["after"][:len(trace["before"])] == trace["before"]):
+        fields["redirect_trace"] = trace
+    return fields
 
 
 def read_mismatch(browser, page, reason, observed, expected, *, redirect_tracking=False):
@@ -489,7 +498,8 @@ class BrowserService:
                         return result(status, browser, PAGE_MESSAGES[status])
                     deadline, interval = content_deadline, 0.25
                 else:
-                    final = result("ok", browser, **fields, **({"redirected": True} if verified_redirect else {}))
+                    final = result("ok", browser, **fields, **({"redirected": True} if verified_redirect else {}),
+                                   **safari_redirect_diagnostics(browser, page, redirect_tracking))
                     if not created or "wait_for_selector" in args:
                         return final
                     # A page this read just created may still be rendering. Without a selector to wait for,

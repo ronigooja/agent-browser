@@ -755,12 +755,15 @@ class ServerTest(unittest.TestCase):
                 if tracking:
                     self.safari.opened["redirect_tracking"] = True
                 self.safari.pages = [{"status": "target_changed", "final_url": final,
-                                      "redirect_reason": "request_identity_mismatch"}]
+                                      "redirect_reason": "request_identity_mismatch",
+                                      "redirect_trace": {"before": ["commit:matched"],
+                                                         "after": ["commit:matched", "redirect:other_frame"]}}]
                 output = self.read("safari")
                 self.assertEqual(output["status"], "target_changed")
                 self.assertEqual(output["mismatch_reason"], "origin_changed")
                 self.assertEqual(output["redirect_evidence"], "unverified" if tracking else "tracking_unavailable")
                 self.assertEqual(output.get("redirect_reason"), "request_identity_mismatch" if tracking else None)
+                self.assertEqual("redirect_trace" in output, tracking)
                 self.assertEqual(output["observed_url"], "https://destination.test/new?REDACTED#REDACTED")
                 self.assertNotIn("text", output)
                 self.assertEqual(bool(self.safari.pages), not tracking)
