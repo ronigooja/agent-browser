@@ -47,7 +47,7 @@ class BrowserOperationTest(unittest.TestCase):
     def test_scope_and_confirm(self):
         candidate = self.candidate()
         self.assertEqual(self.tabs("confirm", candidate_token=candidate, approved=False)["status"], "approval_required")
-        self.assertEqual(self.page("click", candidate, selector="button")["status"], "target_changed")
+        self.assertEqual(self.page("fill", candidate, selector="input", text="Test")["status"], "target_changed")
         self.assertEqual(self.ops.tabs(dict(browser="chrome", action="confirm", candidate_token=candidate, approved=True),
                                        object())["status"], "target_changed")
         target = self.tabs("confirm", candidate_token=candidate, approved=True)["tab_ref"]
@@ -81,13 +81,31 @@ class BrowserOperationTest(unittest.TestCase):
     def test_approved_mutations_and_ambiguous_result_not_retried(self):
         ref = self.target()
         before = len(self.backend.calls)
-        self.assertEqual(self.page("submit", ref, selector="form", approved=False)["status"], "approval_required")
         self.assertEqual(self.tabs("activate", tab_ref=ref, approved=False)["status"], "approval_required")
         self.assertEqual(len(self.backend.calls), before)
         self.backend.replies["page"] = {"status": "timeout"}
-        self.assertEqual(self.page("click", ref, element_ref="element")["status"], "action_unconfirmed")
+        self.assertEqual(self.page("fill", ref, element_ref="element", text="Test")["status"], "action_unconfirmed")
         self.assertEqual(len(self.backend.calls), before + 1)
         self.assertEqual(self.backend.calls[-1][1]["elementRef"], "element")
+
+    def test_page_activation_never_dispatches_with_caller_approval(self):
+        for browser, backend in (("chrome", self.backend), ("safari", self.other)):
+            candidate = self.ops.tabs(dict(browser=browser, action="list"), self.scope)["tabs"][0]["candidate_token"]
+            ref = self.ops.tabs(dict(browser=browser, action="confirm", candidate_token=candidate, approved=True),
+                                self.scope)["tab_ref"]
+            before = list(backend.calls)
+            for action, fields in (("submit", {"selector": "form"}), ("click", {"element_ref": "button"}),
+                                   ("press", {"key": "Enter"})):
+                for approval in ({}, {"approved": False}, {"approved": True}):
+                    with self.subTest(browser=browser, action=action, approval=approval):
+                        args = dict(browser=browser, tab_ref=ref, action=action, **fields, **approval)
+                        self.assertEqual(self.ops.page(args, self.scope)["status"], "action_unavailable")
+                        self.assertEqual(backend.calls, before)
+            for action, fields in (("fill", {"selector": "input", "text": "Test"}),
+                                   ("select", {"selector": "select", "value": "Large"})):
+                args = dict(browser=browser, tab_ref=ref, action=action, **fields)
+                self.assertEqual(self.ops.page(args, self.scope)["status"], "ok")
+                self.assertEqual(backend.calls[-1], ("page", dict(ref=TAB["ref"], expected_url=URL, kind=action, **fields)))
 
     def test_background_js_only_dispatches_explicitly_approved_safari_source(self):
         args = {"browser": "safari", "source": "return (await browser.windows.getAll()).length;", "approved": False}
@@ -114,7 +132,7 @@ class BrowserOperationTest(unittest.TestCase):
     def test_invalid_fields_never_reach_browser(self):
         ref = self.target()
         before = len(self.backend.calls)
-        for action, fields in (("scroll", {"direction": "by"}), ("click", {"selector": "a", "element_ref": "x"}),
+        for action, fields in (("scroll", {"direction": "by"}), ("fill", {"selector": "input", "element_ref": "x", "text": "Test"}),
                                ("wait", {"condition": "invalid"}), ("eval", {"text": "1 + 1"})):
             with self.assertRaises(ValueError):
                 self.page(action, ref, **fields)

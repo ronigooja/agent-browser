@@ -11,11 +11,11 @@ from browser_service import (PAGE_MESSAGES, REQUEST_TIMEOUT, Capabilities, Owned
 PAGE_FIELDS = {
     "info": (), "html": ("selector",), "snapshot": ("selector", "offset"),
     "extract": ("selector", "offset"), "wait": ("selector", "condition", "text"),
-    "click": ("selector", "element_ref"), "scroll": ("selector", "element_ref", "direction", "pixels"),
+    "scroll": ("selector", "element_ref", "direction", "pixels"),
     "fill": ("selector", "element_ref", "text"), "select": ("selector", "element_ref", "value"),
-    "press": ("selector", "element_ref", "key"), "submit": ("selector", "element_ref"),
 }
-PAGE_WRITES = frozenset(("click", "scroll", "fill", "select", "press", "submit"))
+PAGE_WRITES = frozenset(("scroll", "fill", "select"))
+MANUAL_PAGE_ACTIONS = frozenset(("click", "press", "submit"))
 TAB_ACTIONS = ("list", "confirm", "open_background", "open_foreground", "navigate", "activate", "close")
 PAGE_ERRORS = {**PAGE_MESSAGES,
     "stale_element": "The element reference is no longer valid. Take a new snapshot before trying again.",
@@ -272,17 +272,21 @@ class BrowserOperations:
 
     def page(self, args, scope):
         if (not isinstance(args, dict) or not isinstance(args.get("action"), str)
-                or args["action"] not in PAGE_FIELDS or args.get("browser") not in BROWSERS):
+                or args.get("browser") not in BROWSERS):
             raise ValueError("Choose a page action and Safari or Chrome.")
         browser, action = args["browser"], args["action"]
-        extra = ("timeout_ms",) if action == "wait" else ("approved",) if action == "submit" else ()
-        required = ("tab_ref",) + {"wait": ("condition",), "fill": ("text",), "select": ("value",),
-                                    "press": ("key",), "submit": ("approved",)}.get(action, ())
+        # An argument from the caller is not evidence of user approval. Do not
+        # dispatch activation actions until there is an independent approval path.
+        if action in MANUAL_PAGE_ACTIONS:
+            return result("action_unavailable", browser,
+                          "This tool cannot verify user approval for clicks, keypresses or submissions. Ask the user to act directly in the browser; do not use another tool as a workaround.")
+        if action not in PAGE_FIELDS:
+            raise ValueError("Choose a supported page action.")
+        extra = ("timeout_ms",) if action == "wait" else ()
+        required = ("tab_ref",) + {"wait": ("condition",), "fill": ("text",), "select": ("value",)}.get(action, ())
         self.validate(args, ("action", "browser", "tab_ref"), PAGE_FIELDS[action] + extra, required)
-        if action in ("click", "fill", "select", "submit") and not (args.get("selector") or args.get("element_ref")):
+        if action in ("fill", "select") and not (args.get("selector") or args.get("element_ref")):
             raise ValueError("Choose a selector or a snapshot element_ref.")
-        if action == "submit" and args["approved"] is not True:
-            return result("approval_required", browser, "Ask before submitting the specified form.")
         if action == "scroll" and (args.get("direction", "by") not in ("by", "top", "bottom")
                 or (args.get("direction", "by") == "by") != ("pixels" in args)):
             raise ValueError("Scroll by pixels or to top or bottom.")

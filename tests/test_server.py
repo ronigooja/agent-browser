@@ -775,6 +775,10 @@ class ServerTest(unittest.TestCase):
                          {"read_page", "cleanup_tab", "setup_extension", "browser_tabs", "browser_page", "capture_tab", "run_background_js"})
         read_schema = next(tool["inputSchema"] for tool in replies[-1]["result"]["tools"] if tool["name"] == "read_page")
         self.assertNotIn("allow_safari_window_restore", read_schema["properties"])
+        page_fields = next(tool["inputSchema"]["properties"] for tool in replies[-1]["result"]["tools"]
+                           if tool["name"] == "browser_page")
+        self.assertTrue({"click", "press", "submit"}.isdisjoint(page_fields["action"]["enum"]))
+        self.assertTrue({"approved", "key"}.isdisjoint(page_fields))
 
         instructions = replies[3]["result"]["instructions"]
         self.assertIn("No separate permission prompt is needed for this read", instructions)
