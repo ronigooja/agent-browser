@@ -5,7 +5,7 @@ import sys
 
 from browser_backends import default_backends
 from browser_operations import BrowserOperations, PAGE_FIELDS, TAB_ACTIONS
-from browser_policy import BROWSERS, MODES, POLICIES, TOKEN_PATTERN
+from browser_policy import BROWSERS, MODES, POLICIES, READ_TEXT_LIMIT, TOKEN_PATTERN
 from browser_service import BrowserService
 from browser_setup import Setup
 
@@ -60,6 +60,8 @@ TOOLS = [
         "resume_token": token("Same-session retry on the original created tab and requested URL. Use the suggested URL policy, if any."),
         "include_links": {"type": "boolean", "default": False},
         "selector": {"type": "string", "maxLength": 1000, "description": "Scope extraction to the first match."},
+        "max_chars": {"type": "integer", "minimum": 1, "maximum": READ_TEXT_LIMIT, "default": READ_TEXT_LIMIT,
+                      "description": "Maximum returned text length in UTF-16 code units. Does not limit links or titles."},
         "wait_for_selector": {"type": "string", "maxLength": 1000, "description": "Wait up to 8 seconds for requested visible content on dynamic pages, not generic page chrome; independent of selector. A timeout is not evidence login is required."},
     }, ["url"], destructiveHint=False, openWorldHint=True),
     tool("cleanup_tab", "Close only a tab created by read_page, using the cleanup token after the browser task is finished. The browser may close the window if this was its only tab.", {

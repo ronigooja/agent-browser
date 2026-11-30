@@ -547,6 +547,48 @@ class ServerTest(unittest.TestCase):
         self.assertEqual(len(output["links"]), 25)
         self.assertNotIn("private", output)
 
+    def test_read_text_limit_preserves_unicode_and_leaves_links_and_selector_unchanged(self):
+        links = [{"text": "Example link", "url": URL}]
+        for source, limit, expected, truncated in (("😀X", 1, "", True), ("😀X", 2, "😀", True),
+                                                    ("😀X", 3, "😀X", False), ("  X", 1, " ", True),
+                                                    ("😀X", 12000, "😀X", False)):
+            with self.subTest(source=source, limit=limit):
+                self.safari.pages = [{"status": "ok", "text": source, "title": "Title", "final_url": URL, "links": links}]
+                output = self.read("safari", selector="main", include_links=True, max_chars=limit)
+                self.assertEqual((output["status"], output["text"], output["truncated"]), ("ok", expected, truncated))
+                self.assertEqual((output["links"], output["title"]), (links, "Title"))
+                payload = self.safari.calls[-1][1]
+                self.assertEqual((payload["selector"], payload["include_links"]), ("main", True))
+                self.assertNotIn("max_chars", payload)
+        self.safari.pages = [{"status": "ok", "text": "abc", "final_url": URL, "truncated": True, "links": links}]
+        output = self.read("safari", max_chars=3)
+        self.assertTrue(output["truncated"])
+        self.assertNotIn("links", output)
+
+    def test_read_text_limit_does_not_hide_changes_during_settling(self):
+        self.chrome.created()
+        self.chrome.pages = [{"status": "ok", "text": "A" + tail, "final_url": URL}
+                             for tail in ("1", "2", "3", "4", "4", "4", "4")]
+        output = self.read(max_chars=1)
+        self.assertEqual((output["status"], output["text"], output["truncated"]), ("ok", "A", True))
+        self.assertEqual(self.clock.now, 103)
+        self.assertIn("cleanup_token", output)
+
+    def test_read_text_limit_schema_and_validation(self):
+        tools = self.server.dispatch({"jsonrpc": "2.0", "id": 2, "method": "tools/list"})["result"]["tools"]
+        schema = next(tool["inputSchema"] for tool in tools if tool["name"] == "read_page")
+        limit = schema["properties"]["max_chars"]
+        self.assertEqual({k: limit[k] for k in ("type", "minimum", "maximum", "default")},
+                         {"type": "integer", "minimum": 1, "maximum": 12000, "default": 12000})
+        self.assertNotIn("max_chars", schema["required"])
+        for invalid in (0, -1, 12001, 1.0, "1", None, True, False):
+            with self.subTest(value=invalid):
+                response = self.server.dispatch({"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {
+                    "name": "read_page", "arguments": {"browser": "chrome", "url": URL, "max_chars": invalid}}})
+                self.assertEqual(response["error"]["code"], -32602)
+                self.assertIn("max_chars", response["error"]["message"])
+        self.assertEqual(self.chrome.calls, [])
+
     def test_legacy_uninstall_calls_never_dispatch_removal_or_cleanup(self):
         for browser in ("chrome", "safari"):
             for action in ("uninstall", "cleanup_uninstall"):

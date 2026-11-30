@@ -10,6 +10,7 @@ MODES = ("public_background", "existing_tab", "session_tab")
 POLICIES = ("exact", "allow_added_query")
 TOKEN_PATTERN = r"[A-Za-z0-9_-]{32}"
 QUERY_RETRY = ("query_added", "query_serialization_changed")
+READ_TEXT_LIMIT = 12000
 
 
 def result(status, browser=None, message=None, **fields):
@@ -94,7 +95,7 @@ def page_output(page, links):
     original_title = page.get("title", "")
     if not isinstance(original_title, str):
         raise ValueError("Invalid page title")
-    text, title = clipped(original, 12000), clipped(original_title, 500)
+    text, title = clipped(original, READ_TEXT_LIMIT), clipped(original_title, 500)
     truncated = page.get("truncated") is True or text != original or title != original_title
     fields = {"text": text, "title": title, "final_url": page["final_url"]}
     if links:

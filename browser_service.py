@@ -4,7 +4,7 @@ from dataclasses import dataclass
 import secrets
 import time
 
-from browser_policy import (BROWSERS, MODES, POLICIES, QUERY_RETRY, clipped, page_output,
+from browser_policy import (BROWSERS, MODES, POLICIES, QUERY_RETRY, READ_TEXT_LIMIT, clipped, page_output,
                              result, sanitized_url, token_valid, url_key, url_mismatch, with_root_path)
 
 
@@ -312,7 +312,7 @@ class BrowserService:
 
     def read(self, args, scope):
         allowed = {"browser", "url", "mode", "url_policy", "candidate_token", "resume_token",
-                   "selector", "wait_for_selector", "include_links"}
+                   "selector", "wait_for_selector", "include_links", "max_chars"}
         if not isinstance(args, dict) or args.keys() - allowed:
             raise ValueError("Invalid read_page arguments.")
         url = args.get("url")
@@ -323,6 +323,9 @@ class BrowserService:
         browser, mode, policy = args.get("browser"), args.get("mode", MODES[0]), args.get("url_policy", POLICIES[0])
         if mode not in MODES or policy not in POLICIES or type(args.get("include_links", False)) is not bool:
             raise ValueError("Invalid mode, url_policy, or include_links.")
+        max_chars = args.get("max_chars", READ_TEXT_LIMIT)
+        if type(max_chars) is not int or not 1 <= max_chars <= READ_TEXT_LIMIT:
+            raise ValueError(f"max_chars must be an integer between 1 and {READ_TEXT_LIMIT}.")
         for name in ("selector", "wait_for_selector"):
             if name in args:
                 value = args[name]
@@ -350,6 +353,11 @@ class BrowserService:
             response = self.read_selected(args, scope, browser, mode, url, expected, policy, candidate, owned, fields)
         except (ValueError, TypeError, KeyError, AttributeError):
             response = blocker(browser, {"status": "browser_error"})
+        # Limit only the returned text, not the text used to detect when a page settles.
+        if response["status"] == "ok" and max_chars < READ_TEXT_LIMIT:
+            text = clipped(response["text"], max_chars)
+            if text != response["text"]:
+                response = dict(response, text=text, truncated=True)
         # A retry token never grants permission to close a tab, and resolves through live ownership.
         retry_policy = response.get("retry_url_policy")
         if not retry_policy and response["status"] in ("verification_required", "passive_challenge", "page_loading", "no_content", "content_not_ready"):
