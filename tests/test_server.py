@@ -191,10 +191,10 @@ class ServerTest(unittest.TestCase):
             ("safari", snapshot(window("a"), window("b"), last_focused_ref="a"), "no_unique_focused_window"),
             ("chrome", snapshot(window("a"), window("b"), can_create_window=True), "no_unique_focused_window"),
             ("safari", snapshot(window("a", focused=True), window("b", focused=True)), "no_unique_focused_window"),
-            ("safari", snapshot(window(ready=False)), "window_snapshot_unavailable"),
+            ("safari", snapshot(window(ready=False)), "window_not_ready"),
             ("chrome", snapshot(window("a", focused=True, ready=False), window("b"), last_focused_ref="b"),
-             "window_snapshot_unavailable"),
-            ("chrome", snapshot(window("a", ready=False), window("b"), last_focused_ref="a"), "window_snapshot_unavailable"),
+             "window_not_ready"),
+            ("chrome", snapshot(window("a", ready=False), window("b"), last_focused_ref="a"), "window_not_ready"),
         )
         for browser, windows, status in cases:
             with self.subTest(browser=browser, windows=windows):
@@ -205,8 +205,31 @@ class ServerTest(unittest.TestCase):
                 output = self.read(browser)
                 self.assertEqual(output["status"], status)
                 self.assertIn("No foreground fallback was attempted", output["message"])
+                self.assertEqual("yellow minimize button" in output["message"], status == "window_not_ready")
                 self.assertNotIn("cleanup_token", output)
                 self.assertEqual([operation for operation, _, _ in backend.calls], ["status", "find", "window_snapshot"])
+
+    def test_background_tab_open_asks_to_minimize_only_when_the_selected_window_is_not_ready(self):
+        for browser in ("chrome", "safari"):
+            backend = getattr(self, browser)
+            for ready in (False, True):
+                with self.subTest(browser=browser, ready=ready):
+                    backend.calls.clear()
+                    backend.created()
+                    backend.window_snapshot = snapshot(window(ready=ready))
+                    output = self.call("browser_tabs", {"browser": browser, "action": "open_background", "url": URL})
+                    self.assertEqual(output["status"], "ok" if ready else "window_not_ready")
+                    self.assertEqual("yellow minimize button" in output.get("message", ""), not ready)
+                    ops = ["status", "find", "window_snapshot"]
+                    self.assertEqual([op for op, _, _ in backend.calls], ops + (["open"] if ready else []))
+
+    def test_background_read_does_not_treat_page_or_permission_blockers_as_window_state(self):
+        for status in ("permission_required", "login_required", "verification_required", "content_not_ready"):
+            with self.subTest(status=status):
+                self.chrome.pages = [{"status": status}] * 34
+                output = self.read(wait_for_selector="article")
+                self.assertEqual(output["status"], status)
+                self.assertNotIn("yellow minimize button", output["message"])
 
     def test_background_refuses_malformed_snapshots(self):
         self.chrome.tabs = []
@@ -217,7 +240,9 @@ class ServerTest(unittest.TestCase):
             with self.subTest(windows=windows):
                 self.chrome.calls.clear()
                 self.chrome.window_snapshot = windows
-                self.assertEqual(self.read()["status"], "window_snapshot_unavailable")
+                output = self.read()
+                self.assertEqual(output["status"], "window_snapshot_unavailable")
+                self.assertNotIn("yellow minimize button", output["message"])
                 self.assertEqual(self.chrome.calls[-1][0], "window_snapshot")
 
     def test_chrome_read_mismatch_diagnostics_do_not_expose_query_or_fragment(self):

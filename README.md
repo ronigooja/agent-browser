@@ -27,6 +27,8 @@ Chrome public-background reads can reconnect a verified running, windowless Chro
 
 ## Tools
 
+Background operations do not require a particular window placement. If the selected window is reported not ready (`window_not_ready`), ask the user to click its yellow minimize button and say when to retry. Do not check whether it moved to the Dock or Stage Manager, or bring it forward automatically.
+
 Safari has an explicit `setup_extension` action, `front_open_restore`, for a neutral window when the connected profile sees no windows. It requires permission to briefly activate Safari and attempts to return focus to the previous app. Verify the new window's actual profile before using it. Regular background reads never invoke it.
 
 For a new public-background read in windowless Safari Personal, the tool automatically opens the requested page directly in a new window. Safari and the page may be briefly visible; there is no placeholder or separate confirmation prompt. The tool reads only after verifying the opened tab and that the original app retained or regained focus. The active tab stays open and does not receive an automatic cleanup token. If the tool cannot verify the outcome, inspect Safari; it will not open another tab or retry automatically.

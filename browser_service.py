@@ -22,6 +22,7 @@ BLOCKERS = {
     "no_regular_window": "No eligible regular window was available for a background tab. Open a regular window in the connected browser profile, then retry the original URL. No foreground fallback was attempted.",
     "no_unique_focused_window": "The browser could not identify a unique regular window for a background tab. Focus the intended regular window and retry the original URL. No foreground fallback was attempted.",
     "window_snapshot_unavailable": "The browser could not verify the window and tab state needed for this request. Check the intended regular window and retry the original URL. No foreground fallback was attempted.",
+    "window_not_ready": "The intended browser window was not ready for this background operation. Ask the user to click its yellow minimize button, then wait for them to say to continue. No foreground fallback was attempted.",
     "profile_required": "Open the Agent Browser toolbar popup on a regular website in the intended Safari profile and choose Connect this profile.",
     "binding_unavailable": "Open the signed AgentBrowserSafari app to check the connection. No browser operation was sent.",
     "private_access_enabled_or_unverified": "This Safari extension version does not support enabling Private Browsing access. Check for a matching signed update. No page was accessed.",
@@ -140,7 +141,7 @@ def select_window(browser, snapshot):
         ref = next(iter(ready_by_ref))
     else:
         return None, "no_unique_focused_window"
-    return (ref, None) if ready_by_ref[ref] else (None, unavailable)
+    return (ref, None) if ready_by_ref[ref] else (None, "window_not_ready")
 
 
 class Capabilities:
