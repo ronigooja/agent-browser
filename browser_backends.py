@@ -30,6 +30,16 @@ class ExtensionBackend:
 
 
 class ChromeBackend(ExtensionBackend):
+    def request(self, operation, payload, timeout):
+        return self.bridge.request_with_recovery(operation, payload, timeout)
+
+    def initial_status(self, timeout):
+        # Let the dedicated windowless path try its silent wake before waiting.
+        return self.bridge.request_with_recovery("status", {}, timeout, wait=False)
+
+    def recovery_scope(self):
+        return self.bridge.recovery_scope()
+
     def profiles(self):
         return self.bridge.discover_profiles() or {"Default": "Default"}
 

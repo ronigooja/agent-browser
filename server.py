@@ -1,5 +1,6 @@
 """Standalone local stdio MCP server for Agent Browser (Python 3.9+)."""
 
+from contextlib import nullcontext
 import json
 import sys
 
@@ -22,6 +23,7 @@ INSTRUCTIONS = (
     "For public_background, Chrome follows verified HTTP redirects in a newly created tab. Safari does not read a changed destination in a newly created tab: report observed_url and say no page content was read, without exposing internal status codes or automatically reading that address. If query or fragment values are redacted, show the address as text, not a clickable link. Do not call an unverified URL change an HTTP redirect. Otherwise use exact URL matching; only use the suggested added-query policy when appropriate. "
     "Use resume_token when returned to stay on the original created tab. Keep cleanup_token until the task is finished, then call cleanup_tab; do not close while the user is signing in or verifying. "
     "Never install automatically, use the Safari development probe, or separately open the target URL in the foreground as a fallback. For Chrome setup, obtain explicit approval and have the user select a profile if asked. If setup reports update_required, request approval specifically to update and use prepare with update=true before staging. An ordinary disconnection is never a reason to reinstall. "
+    "Chrome requests can wait for the extension to reconnect without opening a window or tab. If still disconnected, report it; do not ask the user to open or minimize a window solely to recover the connection. "
     "Relay the manual loading instructions and check the connection afterward. Once connected, continue automatically on the same requested URL in public_background unless the task explicitly needs login or the tool confirmed login is required; do not preserve a mistakenly chosen session_tab. In Safari, use the signed companion and follow the toolbar popup on a website in the intended profile. The user connects that profile in the popup; no UUID or MCP configuration is needed. Do not offer per-site grants. "
     "For dynamic content, wait_for_selector should identify the requested visible content, not generic page chrome. Blank pages, loading, empty results, and timeouts do not establish a need to sign in. "
     "Do not gate background operations on window minimization, Stage Manager placement, or page visibility. On window_not_ready, ask the user to click the intended window's yellow minimize button, then wait for them to say to continue before retrying the original request. If the blocker persists, report it instead of asking them to repeat the action. Do not ask where the window went or automatically bring it forward. Do not suggest minimizing for other blockers or just because content did not load. "
@@ -151,23 +153,26 @@ class Server:
                 return error(request_id, -32602, "Invalid OpenCode session ID")
             scope = (self.connection_scope, owner)
             image = None
+            chrome = self.service.backends.get("chrome")
+            recovery_scope = getattr(chrome, "recovery_scope", nullcontext)
             try:
-                if name == "read_page":
-                    page = self.service.read(args, scope)
-                elif name == "cleanup_tab":
-                    page = self.service.cleanup(args, scope)
-                elif name == "setup_extension":
-                    page = self.setup.call(args, scope)
-                elif name == "browser_tabs":
-                    page = self.operations.tabs(args, scope)
-                elif name == "browser_page":
-                    page = self.operations.page(args, scope)
-                elif name == "capture_tab":
-                    page, image = self.operations.capture(args, scope)
-                elif name == "run_background_js":
-                    page = self.operations.run_background_js(args)
-                else:
-                    return error(request_id, -32602, "Unknown tool")
+                with recovery_scope():
+                    if name == "read_page":
+                        page = self.service.read(args, scope)
+                    elif name == "cleanup_tab":
+                        page = self.service.cleanup(args, scope)
+                    elif name == "setup_extension":
+                        page = self.setup.call(args, scope)
+                    elif name == "browser_tabs":
+                        page = self.operations.tabs(args, scope)
+                    elif name == "browser_page":
+                        page = self.operations.page(args, scope)
+                    elif name == "capture_tab":
+                        page, image = self.operations.capture(args, scope)
+                    elif name == "run_background_js":
+                        page = self.operations.run_background_js(args)
+                    else:
+                        return error(request_id, -32602, "Unknown tool")
             except ValueError as exc:
                 return error(request_id, -32602, str(exc))
             value = {"content": [{"type": "text", "text": json.dumps(page, ensure_ascii=False, separators=(",", ":"))}]}

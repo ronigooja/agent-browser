@@ -3,6 +3,7 @@
 import ast
 import base64
 from contextlib import ExitStack, contextmanager
+from contextvars import ContextVar
 import ctypes
 import hashlib
 import json
@@ -29,6 +30,20 @@ PROTOCOL = 5
 OPERATIONS = {"status", "find", "window_snapshot", "open", "read", "close", "list", "page", "tab", "front_open", "capture", "capture_chunk", "uninstall"}
 WAKE_WAIT = 2
 WAKE_POLL = 0.05
+RECONNECT_WAIT = 32  # The extension schedules its native reconnect after 30 seconds.
+RECONNECT_POLL = 0.25
+REPLAYABLE = frozenset(("status", "find", "window_snapshot", "list", "read", "capture"))
+REPLAYABLE_PAGE = frozenset(("info", "html", "snapshot", "extract", "wait"))
+recovery_available = ContextVar("chrome_recovery_available", default=True)
+
+
+@contextmanager
+def recovery_scope():
+    token = recovery_available.set(True)
+    try:
+        yield
+    finally:
+        recovery_available.reset(token)
 
 
 def runtime_dir(*, create=True):
@@ -197,7 +212,24 @@ class AmbiguousConnection(ValueError):
     pass
 
 
+@contextmanager
+def reconnect_client(deadline):
+    while time.monotonic() < deadline:
+        with connected_client(deadline) as client:
+            if client is not None:
+                yield client
+                return
+        delay = min(RECONNECT_POLL, deadline - time.monotonic())
+        if delay > 0:
+            time.sleep(delay)
+    yield None
+
+
 def request(operation, payload, timeout):
+    return request_with_recovery(operation, payload, timeout, scoped=False)
+
+
+def request_with_recovery(operation, payload, timeout, *, scoped=True, wait=True):
     """Call the installed extension without Apple Events or launching Chrome.
 
     Only the local wake operation may request a silent profile load before status.
@@ -214,52 +246,102 @@ def request(operation, payload, timeout):
             or type(timeout) not in (int, float) or not 0 < timeout <= 86400):
         return {"status": "invalid_request"}
     deadline = time.monotonic() + timeout
-    message_id = secrets.token_hex(16)
+    overall_deadline = deadline + RECONNECT_WAIT
+    kind = payload.get("kind")
+    replayable = operation in REPLAYABLE or (operation == "page" and isinstance(kind, str) and kind in REPLAYABLE_PAGE)
+    dispatched = False
+    # Validate before checking transport, including when the extension is absent.
+    def packet(deadline):
+        message_id = secrets.token_hex(16)
+        return message_id, frame({"v": PROTOCOL, "id": message_id, "operation": operation, "payload": payload,
+                                  "expires": int((time.time() + max(0, deadline - time.monotonic())) * 1000)})
+
     try:
-        data = frame({"v": PROTOCOL, "id": message_id, "operation": operation, "payload": payload,
-                      "expires": int((time.time() + timeout) * 1000)})
+        message_id, data = packet(deadline)
     except (TypeError, ValueError, RecursionError):
         return {"status": "invalid_request"}
-    dispatched = False
+
+    def can_recover():
+        return wait and not wake and (not scoped or recovery_available.get())
+
+    def no_connection():
+        if operation == "close":
+            return {"status": "cleanup_instance_changed"}
+        return {"status": "disconnected"}
+
+    def recovery_blocker():
+        state = setup_state(ignore_empty=True)
+        if state != "missing" and staged_update_required():
+            return no_connection() if operation == "close" else {"status": "disconnected", "update_required": True}
+        if state != "loaded":
+            return no_connection() if operation == "close" else {
+                "status": {"missing": "extension_required", "pending": "pending"}[state]}
+        return None
+
+    def send(client):
+        nonlocal dispatched
+        client.settimeout(remaining_time(deadline))
+        dispatched = True  # sendall can fail after writing only part of the frame.
+        client.sendall(data)
+        return receive(client.fileno(), deadline)
+
     try:
-        with ExitStack() as stack:
-            client = stack.enter_context(connected_client(deadline))
-            if client is None:
-                state = setup_state(ignore_empty=True)
+        try:
+            with ExitStack() as stack:
+                client = stack.enter_context(connected_client(deadline))
+                if client is None:
+                    if blocked := recovery_blocker():
+                        return blocked
+                    if wake:
+                        client = stack.enter_context(woken_client(deadline))
+                if client is not None:
+                    reply = send(client)
+                elif can_recover():
+                    reply = None
+                else:
+                    return no_connection()
+        except (EOFError, ConnectionError):
+            if not can_recover() or (dispatched and not replayable):
+                raise
+            if not dispatched and (blocked := recovery_blocker()):
+                return blocked
+            reply = None
+        if reply is None:
+            if dispatched and (blocked := recovery_blocker()):
+                return blocked
+            if scoped:
+                recovery_available.set(False)
+            start = time.monotonic()
+            with reconnect_client(min(overall_deadline, start + RECONNECT_WAIT)) as client:
+                if client is None:
+                    return no_connection()
+                deadline = min(overall_deadline, deadline + time.monotonic() - start)
+                if time.monotonic() >= deadline:
+                    return no_connection()
+                message_id, data = packet(deadline)
+                reply = send(client)
+        # A received reply, even if malformed or rejected, is never replayed.
+        if type(reply.get("v")) is not int or reply["v"] != PROTOCOL or reply.get("id") != message_id:
+            # A mismatched host or worker rejects before dispatch; never replay.
+            mismatch = (type(reply.get("v")) is int and reply["v"] > 0 and reply.get("id") == message_id
+                        and (reply.get("status") == "protocol_mismatch"
+                             or (reply["v"] < PROTOCOL and reply.get("status") == "invalid_request")))
+            if mismatch or ("v" not in reply and "error" in reply):
                 if operation == "close":
                     return {"status": "cleanup_instance_changed"}
-                if state != "missing" and staged_update_required():
-                    return {"status": "disconnected", "update_required": True}
-                if wake and state == "loaded":
-                    client = stack.enter_context(woken_client(deadline))
-                if client is None:
-                    return {"status": {"missing": "extension_required", "pending": "pending", "loaded": "disconnected"}[state]}
-            # Older hosts and workers reject this version before dispatching any write.
-            client.settimeout(remaining_time(deadline))
-            dispatched = True
-            client.sendall(data)
-            reply = receive(client.fileno(), deadline)
-            if type(reply.get("v")) is not int or reply["v"] != PROTOCOL or reply.get("id") != message_id:
-                # A mismatched host or worker rejects before dispatch; never replay.
-                mismatch = (type(reply.get("v")) is int and reply["v"] > 0 and reply.get("id") == message_id
-                            and (reply.get("status") == "protocol_mismatch"
-                                 or (reply["v"] < PROTOCOL and reply.get("status") == "invalid_request")))
-                if mismatch or ("v" not in reply and "error" in reply):
-                    if operation == "close":
-                        return {"status": "cleanup_instance_changed"}
-                    return {"status": "disconnected", "update_required": True}
-                raise ValueError("Invalid Chrome background reply")
-            if not isinstance(reply.get("status"), str):
-                raise ValueError("Invalid Chrome background status")
-            if reply["status"] == "protocol_mismatch":
-                return {"status": "cleanup_instance_changed"} if operation == "close" else {
-                    "status": "disconnected", "update_required": True}
-            if operation == "uninstall" and reply["status"] in ("uninstall_dispatched", "uninstall_unverified"):
-                return {"status": "uninstall_unverified"}
-            if operation == "status" and reply["status"] == "ok" and running_update_required(reply.get("version")):
-                # A connected extension that predates this plugin version, or reports none, must be updated.
                 return {"status": "disconnected", "update_required": True}
-            return {key: value for key, value in reply.items() if key not in ("v", "id", "version")}
+            raise ValueError("Invalid Chrome background reply")
+        if not isinstance(reply.get("status"), str):
+            raise ValueError("Invalid Chrome background status")
+        if reply["status"] == "protocol_mismatch":
+            return {"status": "cleanup_instance_changed"} if operation == "close" else {
+                "status": "disconnected", "update_required": True}
+        if operation == "uninstall" and reply["status"] in ("uninstall_dispatched", "uninstall_unverified"):
+            return {"status": "uninstall_unverified"}
+        if operation == "status" and reply["status"] == "ok" and running_update_required(reply.get("version")):
+            # A connected extension that predates this plugin version, or reports none, must be updated.
+            return {"status": "disconnected", "update_required": True}
+        return {key: value for key, value in reply.items() if key not in ("v", "id", "version")}
     except AmbiguousConnection:
         return {"status": "cleanup_unconfirmed" if operation == "close" else "ambiguous"}
     except (OSError, EOFError, ValueError, RecursionError) as error:
@@ -267,7 +349,7 @@ def request(operation, payload, timeout):
             return {"status": "cleanup_unconfirmed"}
         if operation in ("open", "front_open") and dispatched:
             return {"status": "open_unconfirmed"}
-        if operation in ("page", "tab") and dispatched:
+        if operation in ("page", "tab") and dispatched and not replayable:
             return {"status": "action_unconfirmed"}
         if operation == "uninstall" and dispatched:
             return {"status": "uninstall_unverified"}

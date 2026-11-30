@@ -177,7 +177,7 @@ class Setup:
         if state == "extension_pending":
             return self.pending(self.service.backends[browser])
         if state == "extension_disconnected" and reply.get("update_required") is not True:
-            return result(state, browser, "Do not reinstall. In the intended regular Chrome profile, open a regular window and ensure Agent Browser is enabled at chrome://extensions/. Keep it enabled in only one profile and check again.",
+            return result(state, browser, "The Chrome extension is not connected. Do not reinstall or open a window just to retry. Check that Agent Browser is enabled only in the intended profile, then check the connection again.",
                           next_action="check")
         output = blocker(browser, reply)
         if state == "extension_required" or output.get("update_required") is True:

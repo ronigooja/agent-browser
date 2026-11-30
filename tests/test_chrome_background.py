@@ -27,6 +27,7 @@ class BackgroundTest(unittest.TestCase):
         self.env = dict(os.environ, HOME=home, PYTHONNOUSERSITE="1")
         self.runtime = self.enterContext(patch.object(Path, "home", return_value=Path(home)))
         self.addCleanup(self.clean_runtime)
+        self.enterContext(patch.object(bridge, "RECONNECT_WAIT", 0))
 
     def clean_runtime(self):
         directory = bridge.runtime_dir()
@@ -271,6 +272,76 @@ class BackgroundTest(unittest.TestCase):
                         patch.object(bridge.secrets, "token_hex", return_value="0" * 32):
                     self.assertEqual(bridge.request("wake", {}, 5), {"status": "ok"})
             notify.assert_not_called()
+
+    def test_passive_recovery_before_send_shares_budget_across_operations(self):
+        client = Mock()
+        payload = {"kind": "fill", "ref": "original", "text": "fixture"}
+        with patch.object(bridge, "RECONNECT_WAIT", 32), \
+                patch.object(bridge, "setup_state", return_value="loaded"), \
+                patch.object(bridge, "staged_update_required", return_value=False), \
+                patch.object(bridge, "connected_client", return_value=nullcontext(None)), \
+                patch.object(bridge, "reconnect_client", return_value=nullcontext(client)) as reconnect, \
+                patch.object(bridge, "woken_client") as wake, \
+                patch.object(bridge, "receive", return_value={"v": bridge.PROTOCOL, "id": "0" * 32, "status": "target_changed"}), \
+                patch.object(bridge.secrets, "token_hex", return_value="0" * 32), bridge.recovery_scope():
+            self.assertEqual(bridge.request_with_recovery("page", payload, 5), {"status": "target_changed"})
+            self.assertEqual(bridge.request_with_recovery("list", {}, 5), {"status": "disconnected"})
+            reconnect.assert_called_once()
+            wake.assert_not_called()
+            client.sendall.assert_called_once()
+            self.assertEqual(json.loads(client.sendall.call_args.args[0][4:])["payload"], payload)
+
+    def test_interrupted_reads_replay_once_with_original_payload_but_writes_never_replay(self):
+        for operation, kind, replay, status in (
+            ("list", None, True, "ok"), ("read", None, True, "target_changed"),
+            ("page", "extract", True, "target_changed"), ("capture", None, True, "target_changed"),
+            ("open", None, False, "open_unconfirmed"), ("front_open", None, False, "open_unconfirmed"),
+            ("close", None, False, "cleanup_unconfirmed"), ("tab", "navigate", False, "action_unconfirmed"),
+            ("page", "fill", False, "action_unconfirmed"), ("page", "select", False, "action_unconfirmed"),
+            ("page", "scroll", False, "action_unconfirmed"), ("capture_chunk", None, False, "disconnected"),
+        ):
+            with self.subTest(operation=operation, kind=kind):
+                client, recovered = Mock(), Mock()
+                payload = {"ref": "original", **({"kind": kind} if kind else {})}
+                with patch.object(bridge, "RECONNECT_WAIT", 32), \
+                        patch.object(bridge, "setup_state", return_value="loaded"), \
+                        patch.object(bridge, "staged_update_required", return_value=False), \
+                        patch.object(bridge, "connected_client", return_value=nullcontext(client)), \
+                        patch.object(bridge, "reconnect_client", return_value=nullcontext(recovered)) as reconnect, \
+                        patch.object(bridge.secrets, "token_hex", side_effect=["1" * 32, "2" * 32]), \
+                        patch.object(bridge, "receive", side_effect=[EOFError(), {"v": bridge.PROTOCOL, "id": "2" * 32, "status": status}]):
+                    self.assertEqual(bridge.request(operation, payload, 5)["status"], status)
+                client.sendall.assert_called_once()
+                if replay:
+                    reconnect.assert_called_once()
+                    recovered.sendall.assert_called_once()
+                    self.assertEqual(json.loads(recovered.sendall.call_args.args[0][4:])["payload"], payload)
+                else:
+                    reconnect.assert_not_called()
+                    recovered.sendall.assert_not_called()
+
+    def test_reconnect_client_waits_only_until_deadline(self):
+        now = [100.0]
+        def sleep(delay):
+            now[0] += delay
+        with patch.object(bridge.time, "monotonic", side_effect=lambda: now[0]), \
+                patch.object(bridge.time, "sleep", side_effect=sleep), \
+                patch.object(bridge, "connected_client", return_value=nullcontext(None)) as connect:
+            with bridge.reconnect_client(100.5) as result:
+                self.assertIsNone(result)
+        self.assertEqual(now[0], 100.5)
+        self.assertEqual(connect.call_count, 2)
+
+    def test_partial_send_and_malformed_read_never_replay(self):
+        client = Mock()
+        client.sendall.side_effect = BrokenPipeError()
+        with patch.object(bridge, "connected_client", return_value=nullcontext(client)), \
+                patch.object(bridge, "reconnect_client") as reconnect:
+            self.assertEqual(bridge.request("tab", {"kind": "navigate"}, 5), {"status": "action_unconfirmed"})
+            client.sendall.side_effect = None
+            with patch.object(bridge, "receive", return_value={"status": "ok"}):
+                self.assertEqual(bridge.request("list", {}, 5), {"status": "disconnected"})
+            reconnect.assert_not_called()
 
     def test_wake_requires_unambiguous_enabled_regular_profile_and_current_registration(self):
         profile, prefs, settings, entry = self.stage_wake_setup()

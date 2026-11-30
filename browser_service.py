@@ -208,12 +208,15 @@ class BrowserService:
         self.owned = Capabilities(clock, 3600, 256)
         self.resumes = Capabilities(clock, 3600, 256)
 
-    def request(self, browser, operation, payload=None, timeout=REQUEST_TIMEOUT):
+    def request(self, browser, operation, payload=None, timeout=REQUEST_TIMEOUT, *, before_wake=False):
         backend = self.backends.get(browser)
         if backend is None:
             return {"status": "backend_unavailable"}
         try:
-            reply = backend.request(operation, payload or {}, timeout)
+            if before_wake and hasattr(backend, "initial_status"):
+                reply = backend.initial_status(timeout)
+            else:
+                reply = backend.request(operation, payload or {}, timeout)
         except TimeoutError:
             return {"status": "timeout"}
         except (OSError, EOFError, ValueError, TypeError, KeyError, AttributeError):
@@ -225,6 +228,17 @@ class BrowserService:
         if normalized:
             return dict(reply, status=normalized)
         return reply
+
+    def background_status(self, browser, *, allow_wake=True):
+        wake = browser == "chrome" and allow_wake
+        state = self.request(browser, "status", before_wake=wake)
+        if wake and state["status"] == "extension_disconnected" and state.get("update_required") is not True:
+            # Only new public background work may wake a verified windowless Chrome.
+            state = self.request(browser, "wake")
+            if (state["status"] == "extension_disconnected" and state.get("update_required") is not True
+                    and hasattr(self.backends[browser], "initial_status")):
+                state = self.request(browser, "status")
+        return state
 
     def find(self, browser, url, include_private=False):
         reply = self.request(browser, "find", {"url": url, **({"include_private": True} if browser == "safari" and include_private else {})})
@@ -373,12 +387,7 @@ class BrowserService:
         return dict(response, **fields)
 
     def read_selected(self, args, scope, browser, mode, url, expected, policy, candidate, owned, fields):
-        state = self.request(browser, "status")
-        if (browser == "chrome" and mode == "public_background" and owned is None
-                and state["status"] == "extension_disconnected" and state.get("update_required") is not True):
-            # The bridge may wake a verified running, windowless Chrome. Never pass a URL
-            # in this step or try to recover an existing tab's lost connection identity.
-            state = self.request(browser, "wake")
+        state = self.background_status(browser, allow_wake=mode == "public_background" and owned is None)
         if state["status"] != "ok":
             return blocker(browser, state)
         redirect_tracking = bool(owned and owned.redirect_tracking)

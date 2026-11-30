@@ -169,10 +169,7 @@ class BrowserOperations:
             return result("ok", browser, tabs=fields, truncated=reply.get("truncated") is True)
         if action in ("open_background", "open_foreground"):
             url = args["url"]
-            state = request(browser, "status")
-            if (action == "open_background" and browser == "chrome" and state["status"] == "extension_disconnected"
-                    and state.get("update_required") is not True):
-                state = request(browser, "wake")
+            state = self.service.background_status(browser, allow_wake=action == "open_background")
             if state["status"] != "ok":
                 return blocker(browser, state)
             if action == "open_background":

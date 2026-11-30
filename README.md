@@ -27,6 +27,8 @@ Chrome public-background reads can reconnect a verified running, windowless Chro
 
 ## Tools
 
+Chrome requests share one bounded passive reconnect attempt per tool call. Waiting does not launch Chrome, create windows or tabs, or activate the browser. After a transport interruption, eligible reads may retry once with the original target guards; writes that may have been sent and capture transfer chunks are never replayed. The separate windowless wake remains limited to new public-background reads and background tab opens.
+
 Background operations do not require a particular window placement. If the selected window is reported not ready (`window_not_ready`), ask the user to click its yellow minimize button and say when to retry. Do not check whether it moved to the Dock or Stage Manager, or bring it forward automatically.
 
 Safari has an explicit `setup_extension` action, `front_open_restore`, for a neutral window when the connected profile sees no windows. It requires permission to briefly activate Safari and attempts to return focus to the previous app. Verify the new window's actual profile before using it. Regular background reads never invoke it.
