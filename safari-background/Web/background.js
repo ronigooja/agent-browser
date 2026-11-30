@@ -400,22 +400,31 @@ async function tabOperation(data, expires) {
       // The API has no compare-and-update. Keep the pin adjacent to a URL-only
       // update, and do not request tab selection or foreground activation.
       const target = httpURL(data.url).href;
-      await browser.tabs.update(entry.id, {url: target});
-      while (!expired(expires) && selectionEpoch === pin.selection && refs.get(entry.ref) === entry && lastActivation === activation) {
-        const tab = await currentTab(entry);
-        if (!tab || tab.active !== before.tab.active || tab.windowFocused !== before.tab.windowFocused ||
-            (observed(tab)?.href !== target && observed(tab)?.href !== expected)) return actionUnconfirmed;
-        if (!boundary(tab, target)) {
-          const destination = await pinDocument({ref: entry.ref, expected_url: target}, expires);
-          if (!destination.status && lastActivation === activation && stillPinned(destination) &&
-              (expected !== target || destination.frame.documentId !== pin.frame.documentId) &&
-              destination.tab.active === before.tab.active && destination.tab.windowFocused === before.tab.windowFocused) {
-            return {status: "ok", tab: describe(destination.tab, httpURL(target))};
+      // An explicit navigation may replace the Personal document pin. The mailbox
+      // serializes operations; never leave this reference unpinned after the update.
+      const personal = !!entry.personalReadDocument;
+      if (personal) delete entry.personalReadDocument;
+      try {
+        await browser.tabs.update(entry.id, {url: target});
+        while (!expired(expires) && selectionEpoch === pin.selection && refs.get(entry.ref) === entry && lastActivation === activation) {
+          const tab = await currentTab(entry);
+          if (!tab || tab.active !== before.tab.active || tab.windowFocused !== before.tab.windowFocused ||
+              (observed(tab)?.href !== target && observed(tab)?.href !== expected)) return actionUnconfirmed;
+          if (!boundary(tab, target)) {
+            const destination = await pinDocument({ref: entry.ref, expected_url: target}, expires);
+            if (!destination.status && lastActivation === activation && stillPinned(destination) &&
+                (expected !== target || destination.frame.documentId !== pin.frame.documentId) &&
+                destination.tab.active === before.tab.active && destination.tab.windowFocused === before.tab.windowFocused) {
+              if (personal) entry.personalReadDocument = destination.frame.documentId;
+              return {status: "ok", tab: describe(destination.tab, httpURL(target))};
+            }
           }
+          await new Promise(resolve => setTimeout(resolve, 100));
         }
-        await new Promise(resolve => setTimeout(resolve, 100));
+        return actionUnconfirmed;
+      } finally {
+        if (personal && !entry.personalReadDocument && tabs.get(entry.id) === entry) forget(entry.id);
       }
-      return actionUnconfirmed;
     }
     if (kind === "activate") {
       await browser.tabs.update(entry.id, {active: true});

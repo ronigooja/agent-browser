@@ -245,9 +245,11 @@ class BrowserService:
     def open_background(self, browser, url):
         snapshot = self.request(browser, "window_snapshot")
         window_ref, failure = select_window(browser, snapshot)
+        if browser == "safari" and failure == "no_regular_window" and snapshot["status"] == "ok":
+            return self.restore_safari_personal(url)
         if failure:
-            return dict(snapshot, status=failure)
-        return self.open_in_window(browser, url, window_ref)
+            return dict(snapshot, status=failure), None
+        return self.open_in_window(browser, url, window_ref), None
 
     def open_in_window(self, browser, url, window_ref):
         reply = self.request(browser, "open", {"url": url, "window_ref": window_ref})
@@ -255,7 +257,7 @@ class BrowserService:
             return {"status": "browser_error"}
         return reply
 
-    def restore_safari_for_read(self, url):
+    def restore_safari_personal(self, url):
         """Open the target once; trust only a verified Personal open and handback."""
         reply = self.request("safari", "personal_open_target_restore", {"url": url}, 8)
         status = reply["status"]
@@ -263,13 +265,14 @@ class BrowserService:
                 and reply.get("focus") in ("restored", "already_safari", "unchanged")):
             try:
                 if not Tab.from_reply(reply.get("tab")).private:
-                    return reply, None
+                    # The sole active tab may close its window; never grant automatic cleanup.
+                    return {key: value for key, value in reply.items() if key != "ownership"}, None
             except ValueError:
                 pass
         if status == "safari_window_blocked":
             reason = reply.get("reason")
             if reason == "personal_profile_required":
-                return None, result(status, "safari", "This restore is available only for Safari’s Personal profile. Open a regular window in the intended profile before retrying the original read.", reason=reason)
+                return None, result(status, "safari", "This restore is available only for Safari’s Personal profile. Open a regular window in the intended profile before retrying the original request.", reason=reason)
             return None, result(status, "safari", "Safari blocked opening the requested page in a new Personal window. No automatic retry was attempted.",
                                 **({"reason": reason} if isinstance(reason, str) else {}))
         if status in SAFARI_RESTORE_BLOCKERS:
@@ -411,11 +414,9 @@ class BrowserService:
                     return self.choose(browser, alternate, url, policy, scope, False)
                 if mode != "public_background":
                     return result("open_tab_required", browser, "Ask the user to open the exact URL in the intended browser/profile, then try again.")
-                opened = self.open_background(browser, url)
-                if browser == "safari" and opened["status"] == "no_regular_window":
-                    opened, failure = self.restore_safari_for_read(url)
-                    if failure:
-                        return failure
+                opened, failure = self.open_background(browser, url)
+                if failure:
+                    return failure
                 if opened["status"] != "ok":
                     return blocker(browser, opened)
                 tab = Tab.from_reply(opened.get("tab"))

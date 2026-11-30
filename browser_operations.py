@@ -5,7 +5,7 @@ from dataclasses import dataclass
 from browser_capture import CaptureError, collect, crop_png, image_content
 from browser_policy import BROWSERS, clipped, result, token_valid, url_key, url_mismatch
 from browser_service import (PAGE_MESSAGES, REQUEST_TIMEOUT, Capabilities, Owned, Tab,
-                             blocker)
+                             blocker, safari_observed_address)
 
 
 PAGE_FIELDS = {
@@ -189,7 +189,9 @@ class BrowserOperations:
                     target = Target(browser, matches[0])
                     return result("ok", browser, tab_disposition="reused", **matches[0].candidate(),
                                   **self.issue(target, scope, candidate=True))
-                reply = self.service.open_background(browser, url)
+                reply, failure = self.service.open_background(browser, url)
+                if failure:
+                    return failure
             else:
                 reply = request(browser, "front_open", {"url": url})
             if reply["status"] == "tab_ambiguous":
@@ -209,7 +211,9 @@ class BrowserOperations:
                 token = self.service.owned.issue(scope, Owned(browser, url, tab.ref, marker, reply.get("redirect_tracking") is True))
                 if token:
                     fields["cleanup_token"] = token
-            if url_mismatch(tab.url, url_key(url), "exact"):
+            if reason := url_mismatch(tab.url, url_key(url), "exact"):
+                if browser == "safari" and action == "open_background" and reply.get("personal_verified") is True:
+                    return safari_observed_address(reason, tab.url)
                 return result("target_changed", browser, PAGE_ERRORS["target_changed"], **fields)
             fields.update(self.issue(Target(browser, tab), scope, candidate=not created))
             if created and action == "open_background" and "cleanup_token" not in fields:

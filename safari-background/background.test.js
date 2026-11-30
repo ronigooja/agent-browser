@@ -74,7 +74,7 @@ async function harness({windows = [], grant = true, privateAccess = false, ignor
         const changed = properties.url && redirect ? {...properties, url: redirect} : properties;
         windows = [{...window(), tabs: window().tabs.map(tab => tab.id === id ? {...tab, ...changed} :
           changed.active ? {...tab, active: false} : tab)}];
-        if (properties.url) { frameId = randomUUID(); onCommitted.fire({tabId: id, frameId: 0}); }
+        if (properties.url) { frameId = randomUUID(); onCommitted.fire({tabId: id, frameId: 0, documentId: frameId}); }
         if (properties.active) onActivated.fire({tabId: id});
       },
       remove: async id => { closes++; onRemoved.fire(id); },
@@ -606,6 +606,36 @@ test("Personal opens the exact requested URL once and returns the pinned tab aft
   assert.equal(handbacks, 1);
   assert.equal(b.windowCreates.length, 1);
   assert.equal(b.counters().creates, 0);
+});
+
+test("Explicit navigation replaces the Personal document pin only for a verified destination", async () => {
+  const target = "https://requested.test/start", destination = "https://requested.test/next";
+  const b = await harness({personal: true});
+  const opened = await b.restorePersonal(target);
+  const ref = opened.tab.ref;
+  const navigated = await b.call("tab", {ref, expected_url: target, kind: "navigate", url: destination});
+  assert.equal(navigated.status, "ok");
+  assert.equal(navigated.tab.ref, ref);
+  assert.equal(navigated.tab.url, destination);
+  assert.deepEqual({...b.updates[0]}, {url: destination});
+  assert.equal((await b.call("read", {ref, expected_url: target})).status, "target_changed");
+  assert.equal((await b.call("read", {ref, expected_url: destination})).status, "ok");
+  b.replaceDocument();
+  assert.equal((await b.call("read", {ref, expected_url: destination})).status, "target_changed");
+  assert.equal(b.windowCreates.length, 1);
+});
+
+test("Unconfirmed Personal navigation discards the old reference", async () => {
+  const target = "https://requested.test/start", destination = "https://requested.test/next";
+  const redirected = "https://unexpected.test/";
+  const b = await harness({personal: true, redirect: redirected});
+  const opened = await b.restorePersonal(target);
+  const ref = opened.tab.ref;
+  const navigated = await b.call("tab", {ref, expected_url: target, kind: "navigate", url: destination});
+  assert.equal(navigated.status, "action_unconfirmed");
+  assert.equal(navigated.tab, undefined);
+  assert.equal((await b.call("read", {ref, expected_url: redirected})).status, "target_changed");
+  assert.equal(b.updates.length, 1);
 });
 
 test("Personal rejects unverified navigation or identity changes rather than reopening", async () => {

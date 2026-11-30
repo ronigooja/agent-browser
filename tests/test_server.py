@@ -69,6 +69,8 @@ class Fake:
             return getattr(self, "front_restore_reply", {"status": "safari_window_candidate", "focus": "restored", "ref": "private"})
         if operation == "personal_open_target_restore":
             return self.personal_restore_reply
+        if operation == "tab":
+            return self.tab_reply
         raise AssertionError(operation)
 
     def profiles(self):
@@ -329,7 +331,7 @@ class ServerTest(unittest.TestCase):
         self.assertNotIn("cleanup_token", output)
         self.assertEqual([op for op, _, _ in self.safari.calls], ["status", "find", "window_snapshot", "personal_open_target_restore"])
 
-    def test_safari_personal_restore_is_not_used_outside_a_new_windowless_safari_public_read(self):
+    def test_safari_personal_restore_is_not_used_for_existing_session_or_resumed_reads(self):
         self.safari.tabs = self.chrome.tabs = []
         self.safari.window_snapshot = self.chrome.window_snapshot = snapshot()
         for mode in ("existing_tab", "session_tab"):
@@ -348,6 +350,49 @@ class ServerTest(unittest.TestCase):
         output = self.read("safari", resume_token=opened["resume_token"])
         self.assertEqual(output["mismatch_reason"], "tab_not_found")
         self.assertNotIn("personal_open_target_restore", [op for backend in (self.safari, self.chrome) for op, _, _ in backend.calls])
+
+    def test_safari_windowless_background_tab_can_navigate_and_rotates_reference(self):
+        self.safari.tabs = []
+        self.safari.window_snapshot = snapshot()
+        self.safari.personal_restore_reply = {"status": "ok", "created": True, "personal_verified": True,
+                                               "focus": "restored", "tab": tab(), "ownership": "unexpected-marker"}
+        args = {"browser": "safari", "action": "open_background", "url": URL}
+        opened = self.call("browser_tabs", args)
+        self.assertEqual((opened["status"], opened["tab_disposition"]), ("ok", "created"))
+        self.assertNotIn("cleanup_token", opened)
+        self.assertEqual(calls_of(self.safari), [("status", {}), ("find", {"url": URL}), ("window_snapshot", {}),
+                                                 ("personal_open_target_restore", {"url": URL})])
+        destination = "https://example.com/next"
+        self.safari.tab_reply = {"status": "ok", "tab": tab(url=destination)}
+        navigate = {"browser": "safari", "action": "navigate", "tab_ref": opened["tab_ref"], "url": destination}
+        result = self.call("browser_tabs", navigate)
+        self.assertEqual((result["status"], result["url"]), ("ok", destination))
+        self.assertNotEqual(result["tab_ref"], opened["tab_ref"])
+        self.assertEqual(self.safari.calls[-1][1], {"kind": "navigate", "ref": tab()["ref"], "expected_url": URL, "url": destination})
+        self.assertEqual(self.call("browser_tabs", navigate)["status"], "target_changed")
+        self.assertEqual([op for op, _, _ in self.safari.calls].count("tab"), 1)
+
+    def test_safari_windowless_background_tab_withholds_reference_on_unverified_or_changed_target(self):
+        self.safari.tabs = []
+        self.safari.window_snapshot = snapshot()
+        verified = {"status": "ok", "created": True, "personal_verified": True, "focus": "restored", "tab": tab()}
+        for reply, status in (
+            (dict(verified, focus="unconfirmed"), "safari_window_unconfirmed"),
+            (dict(verified, tab=dict(tab(), private=True)), "safari_window_unconfirmed"),
+            ({"status": "safari_window_blocked", "reason": "personal_profile_required"}, "safari_window_blocked"),
+            ({"status": "safari_window_blocked", "reason": "extension_windows_present"}, "safari_window_blocked"),
+            (dict(verified, tab=tab(url="https://example.com/other?secret=hidden")), "target_changed"),
+        ):
+            with self.subTest(status=status, reply=reply):
+                self.safari.calls.clear()
+                self.safari.personal_restore_reply = reply
+                output = self.call("browser_tabs", {"browser": "safari", "action": "open_background", "url": URL})
+                self.assertEqual(output["status"], status)
+                self.assertTrue({"tab_ref", "cleanup_token", "candidate_token", "text"}.isdisjoint(output))
+                if status == "target_changed":
+                    self.assertEqual(output["observed_url"], "https://example.com/other?REDACTED")
+                self.assertEqual([op for op, _, _ in self.safari.calls],
+                                 ["status", "find", "window_snapshot", "personal_open_target_restore"])
 
     def test_safari_personal_restore_rejects_removed_opt_in(self):
         response = self.server.dispatch({"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {
@@ -851,7 +896,7 @@ class ServerTest(unittest.TestCase):
         self.assertNotIn("removal_confirmed", setup_fields)
 
         instructions = replies[3]["result"]["instructions"]
-        self.assertIn("No separate permission prompt is needed for this read", instructions)
+        self.assertIn("No separate permission prompt is needed for this open", instructions)
         self.assertIn("including X and other social sites", instructions)
         self.assertIn("automatically start with public_background", instructions)
         self.assertIn("use session_tab only when the task explicitly needs login or the tool returns login_required", instructions)
