@@ -9,7 +9,7 @@ jobs:
   build:
     if: github.ref == 'refs/heads/main'
     environment: safari-signing
-    runs-on: macos-15
+    runs-on: macos-15-intel
     timeout-minutes: 15
     env:
       SAFARI_TEAM: VJW97R9ZWQ
