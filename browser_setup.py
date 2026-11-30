@@ -153,7 +153,7 @@ class Setup:
                       next_action="check", **({"profile": profile} if profile else {}))
 
     def check(self, browser):
-        reply = self.service.request(browser, "status")
+        reply = self.service.background_status(browser)
         state = reply["status"]
         if state == "ok":
             if browser == "chrome":

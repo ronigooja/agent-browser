@@ -134,6 +134,10 @@ class BrowserOperations:
                 target = self.candidates.get(args["candidate_token"], scope)
                 if target is None or target.browser != browser:
                     return self.fail(browser, "target_changed")
+            if action == "list":
+                state = self.service.background_status(browser)
+                if state["status"] != "ok":
+                    return blocker(browser, state)
             reply = request(browser, "list" if action == "list" else "find", None if target is None else {
                 "url": target.tab.url, **({"include_private": True} if browser == "safari" and target.tab.private else {})})
             if reply["status"] != "ok":

@@ -233,7 +233,7 @@ class BrowserService:
         wake = browser == "chrome" and allow_wake
         state = self.request(browser, "status", before_wake=wake)
         if wake and state["status"] == "extension_disconnected" and state.get("update_required") is not True:
-            # Only new public background work may wake a verified windowless Chrome.
+            # Wake sends only a status probe, never a URL, and cannot create a window or tab.
             state = self.request(browser, "wake")
             if (state["status"] == "extension_disconnected" and state.get("update_required") is not True
                     and hasattr(self.backends[browser], "initial_status")):
@@ -387,7 +387,8 @@ class BrowserService:
         return dict(response, **fields)
 
     def read_selected(self, args, scope, browser, mode, url, expected, policy, candidate, owned, fields):
-        state = self.background_status(browser, allow_wake=mode == "public_background" and owned is None)
+        # A candidate or created-tab reference belongs to its old connection; do not wake for it.
+        state = self.background_status(browser, allow_wake=owned is None and candidate is None)
         if state["status"] != "ok":
             return blocker(browser, state)
         redirect_tracking = bool(owned and owned.redirect_tracking)

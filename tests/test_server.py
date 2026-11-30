@@ -47,7 +47,7 @@ class Fake:
             return {"status": self.state, **({"update_required": True} if self.update_required else {})}
         if operation == "wake":
             return {"status": self.wake_state}
-        if operation == "find":
+        if operation in ("find", "list"):
             return {"status": "ok", "tabs": self.tabs}
         if operation == "window_snapshot":
             return self.window_snapshot
@@ -432,13 +432,31 @@ class ServerTest(unittest.TestCase):
             ("read", {"ref": tab()["ref"], "expected_url": URL}),
         ])
 
-    def test_recovery_is_not_a_setup_check_or_existing_tab_operation(self):
+    def test_chrome_recovery_applies_to_first_time_read_only_entries_but_not_safari(self):
         self.chrome.state = self.safari.state = "disconnected"
+        self.chrome.wake_state = "ok"
+        self.chrome.state = "ok"
         for call in (lambda: self.setup("check"), lambda: self.read(mode="existing_tab"),
-                     lambda: self.read(mode="session_tab"), lambda: self.read(browser="safari")):
-            self.assertEqual(call()["status"], "extension_disconnected")
-        self.assertEqual([op for op, _, _ in self.chrome.calls], ["status"] * 3)
+                     lambda: self.read(mode="session_tab"),
+                     lambda: self.call("browser_tabs", {"browser": "chrome", "action": "list"})):
+            self.chrome.calls.clear()
+            self.chrome.state = "disconnected"
+            self.assertNotEqual(call()["status"], "extension_disconnected")
+            self.assertEqual([op for op, _, _ in self.chrome.calls][:2], ["status", "wake"])
+            self.assertFalse(any(data for op, data, _ in self.chrome.calls if op == "wake"))
+        self.assertEqual(self.read(browser="safari")["status"], "extension_disconnected")
         self.assertEqual([op for op, _, _ in self.safari.calls], ["status"])
+
+    def test_confirmed_chrome_candidate_does_not_wake_or_rebind_after_disconnect(self):
+        choice = self.read(mode="session_tab")
+        self.assertEqual(choice["status"], "tab_confirmation_required")
+        token = choice["candidate"]["candidate_token"]
+        self.chrome.calls.clear()
+        self.chrome.state = "disconnected"
+        self.chrome.wake_state = "ok"
+        output = self.read(mode="session_tab", candidate_token=token)
+        self.assertEqual(output["status"], "extension_disconnected")
+        self.assertEqual([op for op, _, _ in self.chrome.calls], ["status"])
 
     def test_failed_chrome_wake_does_not_send_a_url(self):
         self.chrome.state = "disconnected"
@@ -733,8 +751,8 @@ class ServerTest(unittest.TestCase):
                 self.chrome.calls.clear()
                 self.assertEqual(self.read()["status"], expected)
                 self.assertEqual(self.setup("check")["status"], expected)
-                read_ops = ["status", "wake"] if native == "disconnected" else ["status"]
-                self.assertEqual([call[0] for call in self.chrome.calls], read_ops + ["status"])
+                ops = ["status", "wake"] if native == "disconnected" else ["status"]
+                self.assertEqual([call[0] for call in self.chrome.calls], ops + ops)
 
     def test_old_protocol_update_requires_explicit_approval_and_single_use_grant(self):
         self.chrome.state, self.chrome.update_required = "disconnected", True
