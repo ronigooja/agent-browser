@@ -84,7 +84,7 @@ TOOLS = [
         "tab_ref": token("From successful confirmation or a tab created for this session."),
         "approved": {"type": "boolean", "description": "True only after explicit approval of confirm, open_foreground, activate, or close."},
     }, ["browser", "action"], openWorldHint=True),
-    tool("browser_page", "Inspect, scroll, fill, or select on a confirmed or tool-created tab. To scroll or load more content, first create the tab with browser_tabs(open_background) for a URL not yet read; read_page does not return tab_ref. Clicks, keypresses and submission must be performed by the user directly in the browser. Stop at human verification.", {
+    tool("browser_page", "Inspect, scroll, fill, or select on a confirmed or tool-created tab. To scroll or load more content, first create the tab with browser_tabs(open_background) for a URL not yet read; read_page does not return tab_ref. If the scroll result reports visibility "hidden", the page may not run scroll or intersection handlers, so scroll-triggered loading can fail even when moved is true; report that limit instead of bringing a window forward. Clicks, keypresses and submission must be performed by the user directly in the browser. Stop at human verification.", {
         "browser": enum(BROWSERS), "action": enum(PAGE_FIELDS), "tab_ref": token("From browser_tabs in this session."),
         "selector": {"type": "string", "maxLength": 1000},
         "element_ref": {"type": "string", "maxLength": 256, "description": "Short-lived element identifier from this document's snapshot; alternative to selector."},
