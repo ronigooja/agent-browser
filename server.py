@@ -51,7 +51,7 @@ def tool(name, description, properties, required, **annotations):
 
 
 TOOLS = [
-    tool("read_page", "Read visible text from an HTTP(S) page in Safari or Chrome. Use selector when the target region is known, max_chars when a short excerpt is enough, and include_links only when link URLs are needed.", {
+    tool("read_page", "Read visible text from an HTTP(S) page in Safari or Chrome. Use selector when the target region is known, max_chars when a short excerpt is enough, and include_links only when link URLs are needed. In Code Mode, return only fields needed for the task; preserve status, user-action messages, and tokens needed for confirmation, resumption, or cleanup.", {
         "url": {"type": "string", "maxLength": 2048},
         "browser": enum(BROWSERS),
         "mode": enum(MODES, default=MODES[0], description="public_background: reuse a matching regular tab or open one in the background. existing_tab: never open a tab. session_tab: require a confirmed existing tab for login-dependent reads or an explicitly requested Safari private tab."),

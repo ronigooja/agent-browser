@@ -862,6 +862,8 @@ class ServerTest(unittest.TestCase):
         read_tool = next(tool for tool in replies[-1]["result"]["tools"] if tool["name"] == "read_page")
         for field in ("selector", "max_chars", "include_links"):
             self.assertIn(field, read_tool["description"])
+        self.assertIn("In Code Mode, return only fields needed for the task", read_tool["description"])
+        self.assertIn("user-action messages, and tokens needed for confirmation, resumption, or cleanup", read_tool["description"])
         self.assertIn("timeout is not evidence login is required", read_schema["properties"]["wait_for_selector"]["description"])
 
     def test_query_policy_preserves_key_value_multiplicity_and_fragment(self):
