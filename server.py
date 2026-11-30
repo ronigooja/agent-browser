@@ -51,17 +51,17 @@ def tool(name, description, properties, required, **annotations):
 
 
 TOOLS = [
-    tool("read_page", "Read visible text and optionally links from an HTTP(S) page in Safari or Chrome. For generic research and public URLs, including social sites, use public_background to reuse a matching tab or open the URL in the background. Browser/profile selection or an existing login does not require session_tab. Use session_tab for login-dependent reads or an explicitly requested Safari private tab; obtain explicit user confirmation before providing candidate_token.", {
+    tool("read_page", "Read visible text from an HTTP(S) page in Safari or Chrome. Use selector when the target region is known, max_chars when a short excerpt is enough, and include_links only when link URLs are needed.", {
         "url": {"type": "string", "maxLength": 2048},
         "browser": enum(BROWSERS),
-        "mode": enum(MODES, default=MODES[0], description="Use public_background for generic research and public URLs. For URL-based research, use session_tab only for explicitly login-dependent tasks or after login_required. For a requested Safari private tab, use session_tab. existing_tab never opens a tab."),
+        "mode": enum(MODES, default=MODES[0], description="public_background: reuse a matching regular tab or open one in the background. existing_tab: never open a tab. session_tab: require a confirmed existing tab for login-dependent reads or an explicitly requested Safari private tab."),
         "url_policy": enum(POLICIES, default=POLICIES[0], description="allow_added_query permits only new query keys on the same origin, path and fragment; every requested key/value count must be preserved."),
         "candidate_token": token("For session_tab only, after the user confirms the returned candidate."),
         "resume_token": token("Same-session retry on the original created tab and requested URL. Use the suggested URL policy, if any."),
         "include_links": {"type": "boolean", "default": False},
         "selector": {"type": "string", "maxLength": 1000, "description": "Scope extraction to the first match."},
         "max_chars": {"type": "integer", "minimum": 1, "maximum": READ_TEXT_LIMIT, "default": READ_TEXT_LIMIT,
-                      "description": "Maximum returned text length in UTF-16 code units. Does not limit links or titles."},
+                      "description": "Limit returned text to this many UTF-16 code units, not tokens. Does not limit links or titles. Clipping sets truncated."},
         "wait_for_selector": {"type": "string", "maxLength": 1000, "description": "Wait up to 8 seconds for requested visible content on dynamic pages, not generic page chrome; independent of selector. A timeout is not evidence login is required."},
     }, ["url"], destructiveHint=False, openWorldHint=True),
     tool("cleanup_tab", "Close only a tab created by read_page, using the cleanup token after the browser task is finished. The browser may close the window if this was its only tab.", {
