@@ -53,7 +53,7 @@ def tool(name, description, properties, required, **annotations):
 
 
 TOOLS = [
-    tool("read_page", "Read visible text from an HTTP(S) page in Safari or Chrome. Use selector when the target region is known, max_chars when a short excerpt is enough, and include_links only when link URLs are needed. In Code Mode, return only fields needed for the task; preserve status, user-action messages, and tokens needed for confirmation, resumption, or cleanup. Example for link URLs only: read_page with a selector for the section and include_links, then return status plus the links field instead of the whole result.", {
+    tool("read_page", "Read visible text from an HTTP(S) page in Safari or Chrome. Use selector when the target region is known, max_chars when a short excerpt is enough, and include_links only when link URLs are needed. In Code Mode, return only fields needed for the task; preserve status, user-action messages, and tokens needed for confirmation, resumption, or cleanup.", {
         "url": {"type": "string", "maxLength": 2048},
         "browser": enum(BROWSERS),
         "mode": enum(MODES, default=MODES[0], description="public_background: reuse a matching regular tab or open one in the background. existing_tab: never open a tab. session_tab: require a confirmed existing tab for login-dependent reads or an explicitly requested Safari private tab."),
@@ -66,7 +66,7 @@ TOOLS = [
                       "description": "Limit returned text to this many UTF-16 code units, not tokens. Does not limit links or titles. Clipping sets truncated."},
         "wait_for_selector": {"type": "string", "maxLength": 1000, "description": "Wait up to 8 seconds for requested visible content on dynamic pages, not generic page chrome; independent of selector. A timeout is not evidence login is required."},
     }, ["url"], destructiveHint=False, openWorldHint=True),
-    tool("cleanup_tab", "Close only a tab created by read_page, using the cleanup token after the browser task is finished. The browser may close the window if this was its only tab.", {
+    tool("cleanup_tab", "Close only a tab created by read_page or browser_tabs(open_background), using the cleanup token after the browser task is finished. The browser may close the window if this was its only tab.", {
         "cleanup_token": token("The cleanup token returned by read_page or browser_tabs, not a candidate or resume token."),
     }, ["cleanup_token"], destructiveHint=True, openWorldHint=False),
     tool("setup_extension", "Check or manage the selected local extension. For Chrome setup, obtain explicit approval before prepare and use its install grant. For an update_required result, obtain explicit update approval and use update=true. Relay the manual loading or reload instructions, then check. Uninstall and installation-file cleanup must be performed manually by the user.", {
@@ -88,11 +88,12 @@ TOOLS = [
         "browser": enum(BROWSERS), "action": enum(PAGE_FIELDS), "tab_ref": token("From browser_tabs in this session."),
         "selector": {"type": "string", "maxLength": 1000},
         "element_ref": {"type": "string", "maxLength": 256, "description": "Short-lived element identifier from this document's snapshot; alternative to selector."},
-        "offset": {"type": "integer", "minimum": 0, "maximum": 10000},
-        "text": {"type": "string", "maxLength": 4000}, "value": {"type": "string", "maxLength": 1000},
+        "offset": {"type": "integer", "minimum": 0, "maximum": 10000, "description": "snapshot or extract only: continue from next_offset."},
+        "text": {"type": "string", "maxLength": 4000, "description": "fill: the text to enter. wait with condition text: the text to wait for."},
+        "value": {"type": "string", "maxLength": 1000, "description": "select only: the option to choose. Use text, not value, for fill."},
         "direction": enum(("by", "top", "bottom")),
-        "pixels": {"type": "integer", "minimum": -10000, "maximum": 10000},
-        "condition": enum(("visible", "hidden", "text")),
+        "pixels": {"type": "integer", "minimum": -10000, "maximum": 10000, "description": "scroll with direction by: signed distance."},
+        "condition": enum(("visible", "hidden", "text"), description="wait only; wait with selector for visible or hidden, or text for text."),
         "timeout_ms": {"type": "integer", "minimum": 0, "maximum": 30000, "default": 8000},
     }, ["browser", "action", "tab_ref"], openWorldHint=True),
     tool("capture_tab", "Capture a PNG viewport or the visible portion of a CSS-selected element in Chrome or Safari. The confirmed tab must already be active in its focused window. This tool does not switch tabs or scroll. In Chrome, open the extension popup and turn on Screenshot access once.", {
