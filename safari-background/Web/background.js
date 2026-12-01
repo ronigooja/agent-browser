@@ -689,7 +689,16 @@ async function frontOpen({url}, expires) {
     const description = describe(tab, observed(tab) ?? target);
     const entry = refs.get(description?.ref);
     if (!entry) return unconfirmedBecause("created_tab_unreferenced");
-    const created = await currentTab(entry);
+    // A new tab reports a blank address until its navigation commits. Wait briefly for the exact target; any
+    // other known address, or a tab that is no longer active, stops at once.
+    const settleUntil = Math.min(expires, Date.now() + 1400);
+    let created = await currentTab(entry);
+    while (created?.active === true && observed(created)?.href !== target.href && Date.now() + 100 < settleUntil &&
+           selection === selectionEpoch && (created.url === undefined || created.url === "" || created.url === "about:blank" ||
+           observed(created)?.href === undefined)) {
+      await new Promise(resolve => setTimeout(resolve, 100));
+      created = await currentTab(entry);
+    }
     if (selection !== selectionEpoch || expired(expires)) return unconfirmedBecause("epoch_or_expired_before_focus");
     if (created?.active !== true) return unconfirmedBecause("created_tab_not_active_on_reread");
     if (observed(created)?.href !== target.href) return unconfirmedBecause("created_tab_url_differs");

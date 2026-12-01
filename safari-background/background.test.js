@@ -17,7 +17,11 @@ const viewportCrop = {x: 0, y: 0, width: 800, height: 600, viewport_width: 800, 
 async function harness({windows = [], grant = true, privateAccess = false, ignoreDocumentTarget = false,
   getAll, nativeMessage, checkPrivate, pageResult, captureImage, operationChangedDocument = false,
   captureEvent, redirect, createdRedirect, qualificationEvent, qualificationThrows = false, checkGrant, focusPageSignal = "valid", initiallySelected = true,
-  personal = false, delayedWindowCreated = false, refuseFocus = false} = {}) {
+  personal = false, delayedWindowCreated = false, refuseFocus = false, blankReads = 0, committedAddress} = {}) {
+  let reads = 0, blankTarget;
+  // Safari reports a blank address for a new tab until its navigation commits.
+  const blanking = rows => !blankTarget ? rows : rows.map(row => ({...row, tabs: row.tabs.map(tab => tab.id !== blankTarget.id ? tab :
+    {...tab, url: ++reads > blankReads ? blankTarget.final : ""})}));
   let scripts = 0, creates = 0, closes = 0, focuses = 0, captures = 0;
   const windowCreates = [];
   let frameId = documentId;
@@ -57,6 +61,7 @@ async function harness({windows = [], grant = true, privateAccess = false, ignor
         creates++;
         const chosen = windows.find(row => row.id === windowId);
         const tab = {...existing, id: 2, windowId, active, url: createdRedirect ?? target};
+        if (blankReads) blankTarget = {id: tab.id, final: committedAddress ?? target};
         // Safari returns value snapshots; a later create cannot mutate the prior one.
         windows = windows.map(row => row.id === windowId ? {...chosen, tabs: [...chosen.tabs.map(item => active ? {...item, active: false} : item), tab]} : row);
         if (active) onActivated.fire({tabId: tab.id});
@@ -105,7 +110,7 @@ async function harness({windows = [], grant = true, privateAccess = false, ignor
         browser.runtime.onMessage.fire("focus_window_loaded", sender, () => {});
       }
       return rows;
-    }, get: async id => windows.find(row => row.id === id), getCurrent: async () => window(), onFocusChanged, onCreated,
+    }, get: async (id, options) => { const row = windows.find(item => item.id === id); return row && options?.populate ? blanking([row])[0] : row; }, getCurrent: async () => window(), onFocusChanged, onCreated,
       create: async properties => {
         windowCreates.push(properties);
         if (qualificationThrows) throw Error("reply lost");
@@ -960,6 +965,21 @@ test("foreground open is explicit, unowned and never creates a window", async ()
   assert.equal(result.created, true);
   assert.equal(result.ownership, undefined);
   assert.equal(browser.counters().focuses, 1);
+});
+
+test("foreground open waits for a blank new tab to commit the exact address", async () => {
+  const browser = await harness({windows: windowWithTab(), blankReads: 3});
+  const result = await browser.call("front_open", {url: "https://example.org/"});
+  assert.equal(result.status, "ok");
+  assert.equal(result.created, true);
+  assert.equal(browser.counters().focuses, 1);
+});
+
+test("foreground open stops at once on a different committed address", async () => {
+  const browser = await harness({windows: windowWithTab(), blankReads: 1, committedAddress: "https://example.net/"});
+  const result = await browser.call("front_open", {url: "https://example.org/"});
+  assert.deepEqual(JSON.parse(JSON.stringify(result)), {status: "action_unconfirmed", reason: "created_tab_url_differs"});
+  assert.equal(browser.counters().focuses, 0);
 });
 
 test("unconfirmed foreground open and activate report only a fixed reason code", async () => {
