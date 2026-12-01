@@ -321,6 +321,8 @@ function pinnedResult(results, frame) {
 
 const pageStatuses = new Set([...readStatuses, "target_changed", "stale_element", "action_unavailable", "action_unconfirmed"]);
 const actionUnconfirmed = {status: "action_unconfirmed"};
+// Fixed diagnostic code only; never include URLs, titles or page content.
+function unconfirmedBecause(reason) { return {status: "action_unconfirmed", reason}; }
 
 async function page(data, expires) {
   const {ref, expected_url, ...options} = data;
@@ -429,10 +431,11 @@ async function tabOperation(data, expires) {
     if (kind === "activate") {
       await browser.tabs.update(entry.id, {active: true});
       const selected = await checkPin(pin);
-      if (selected.tab?.active !== true || !stillPinned(pin)) return actionUnconfirmed;
+      if (selected.tab?.active !== true || !stillPinned(pin)) return unconfirmedBecause("activate_tab_not_active");
       await browser.windows.update(entry.window, {focused: true});
       const after = await checkPin(pin);
-      if (after.tab?.windowFocused !== true || after.tab.active !== true || !stillPinned(pin)) return actionUnconfirmed;
+      if (after.tab?.windowFocused !== true) return unconfirmedBecause("activate_window_not_focused");
+      if (after.tab.active !== true || !stillPinned(pin)) return unconfirmedBecause("activate_after_focus_changed");
       return {status: "ok", tab: describe(after.tab, httpURL(expected))};
     }
     await browser.tabs.remove(entry.id);
@@ -680,19 +683,24 @@ async function frontOpen({url}, expires) {
   if (expired(expires)) return {status: "timeout"};
   try {
     const tab = await browser.tabs.create({windowId: window.id, active: true, url: target.href});
-    if (selection !== selectionEpoch || expired(expires) || !regular(tab) || tab.windowId !== window.id ||
-        tab.active !== true || window.tabs.some(previous => previous.id === tab.id) || tabs.has(tab.id)) return actionUnconfirmed;
+    if (selection !== selectionEpoch || expired(expires)) return unconfirmedBecause("epoch_or_expired_after_create");
+    if (!regular(tab) || tab.windowId !== window.id || window.tabs.some(previous => previous.id === tab.id) || tabs.has(tab.id)) return unconfirmedBecause("created_tab_unexpected");
+    if (tab.active !== true) return unconfirmedBecause("created_tab_inactive");
     const description = describe(tab, observed(tab) ?? target);
     const entry = refs.get(description?.ref);
-    if (!entry) return actionUnconfirmed;
+    if (!entry) return unconfirmedBecause("created_tab_unreferenced");
     const created = await currentTab(entry);
-    if (selection !== selectionEpoch || expired(expires) || created?.active !== true || observed(created)?.href !== target.href) return actionUnconfirmed;
+    if (selection !== selectionEpoch || expired(expires)) return unconfirmedBecause("epoch_or_expired_before_focus");
+    if (created?.active !== true) return unconfirmedBecause("created_tab_not_active_on_reread");
+    if (observed(created)?.href !== target.href) return unconfirmedBecause("created_tab_url_differs");
     await browser.windows.update(window.id, {focused: true});
     const after = await currentTab(entry);
-    if (await setupStatus() !== "ok" || selection !== selectionEpoch || refs.get(entry.ref) !== entry || expired(expires) ||
-        after?.active !== true || after.windowFocused !== true || observed(after)?.href !== target.href) return actionUnconfirmed;
+    if (await setupStatus() !== "ok" || selection !== selectionEpoch || refs.get(entry.ref) !== entry || expired(expires)) return unconfirmedBecause("epoch_or_expired_after_focus");
+    if (after?.active !== true) return unconfirmedBecause("after_focus_tab_inactive");
+    if (after.windowFocused !== true) return unconfirmedBecause("after_focus_window_not_focused");
+    if (observed(after)?.href !== target.href) return unconfirmedBecause("after_focus_url_differs");
     return {status: "ok", tab: describe(after, target), created: true};
-  } catch (_) { return actionUnconfirmed; }
+  } catch (_) { return unconfirmedBecause("exception"); }
 }
 
 async function frontOpenRestore(expires, authorize, trace, personalURL, handback) {

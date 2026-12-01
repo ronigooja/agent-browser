@@ -15,6 +15,14 @@ PAGE_FIELDS = {
     "fill": ("selector", "element_ref", "text"), "select": ("selector", "element_ref", "value"),
 }
 PAGE_WRITES = frozenset(("scroll", "fill", "select"))
+# Fixed diagnostic codes from Safari's foreground open and activate; never URLs or page content.
+UNCONFIRMED_REASONS = frozenset((
+    "epoch_or_expired_after_create", "created_tab_unexpected", "created_tab_inactive", "created_tab_unreferenced",
+    "epoch_or_expired_before_focus", "created_tab_not_active_on_reread", "created_tab_url_differs",
+    "epoch_or_expired_after_focus", "after_focus_tab_inactive", "after_focus_window_not_focused",
+    "after_focus_url_differs", "exception", "activate_tab_not_active", "activate_window_not_focused",
+    "activate_after_focus_changed",
+))
 MANUAL_PAGE_ACTIONS = frozenset(("click", "press", "submit"))
 TAB_ACTIONS = ("list", "confirm", "open_background", "open_foreground", "navigate", "activate", "close")
 PAGE_ERRORS = {**PAGE_MESSAGES,
@@ -42,17 +50,18 @@ class BrowserOperations:
         self.candidates = Capabilities(service.clock, 300, 256)
         self.targets = Capabilities(service.clock, 1800, 256)
 
-    def fail(self, browser, status, *, write=False):
+    def fail(self, browser, status, *, write=False, reason=None):
         if write and status in ("timeout", "browser_error", "response_too_large", "open_unconfirmed"):
             status = "action_unconfirmed"
         if status in PAGE_ERRORS:
-            return result(status, browser, PAGE_ERRORS[status])
+            extra = {"reason": reason} if status == "action_unconfirmed" and reason in UNCONFIRMED_REASONS else {}
+            return result(status, browser, PAGE_ERRORS[status], **extra)
         return blocker(browser, {"status": status})
 
     def failed_reply(self, browser, reply, *, write=False):
         if reply["status"] == "extension_disconnected" and reply.get("update_required") is True:
             return blocker(browser, reply)
-        return self.fail(browser, reply["status"], write=write)
+        return self.fail(browser, reply["status"], write=write, reason=reply.get("reason"))
 
     def run_background_js(self, args):
         if not isinstance(args, dict) or set(args) != {"browser", "source", "approved"}:

@@ -88,6 +88,19 @@ class BrowserOperationTest(unittest.TestCase):
         self.assertEqual(len(self.backend.calls), before + 1)
         self.assertEqual(self.backend.calls[-1][1]["elementRef"], "element")
 
+    def test_unconfirmed_write_reports_only_allowlisted_reason(self):
+        ref = self.target()
+        for reason, expected in (("after_focus_window_not_focused", True), ("https://secret.example/", False), (7, False)):
+            with self.subTest(reason=reason):
+                self.other.replies["tab"] = {"status": "action_unconfirmed", "reason": reason}
+                candidate = self.ops.tabs(dict(browser="safari", action="list"), self.scope)["tabs"][0]["candidate_token"]
+                safari_ref = self.ops.tabs(dict(browser="safari", action="confirm", candidate_token=candidate, approved=True),
+                                           self.scope)["tab_ref"]
+                output = self.ops.tabs(dict(browser="safari", action="activate", tab_ref=safari_ref, approved=True), self.scope)
+                self.assertEqual(output["status"], "action_unconfirmed")
+                self.assertEqual(output.get("reason") == reason, expected)
+                self.assertNotIn("secret", str(output))
+
     def test_page_activation_never_dispatches_with_caller_approval(self):
         for browser, backend in (("chrome", self.backend), ("safari", self.other)):
             candidate = self.ops.tabs(dict(browser=browser, action="list"), self.scope)["tabs"][0]["candidate_token"]

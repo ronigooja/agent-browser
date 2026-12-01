@@ -17,7 +17,7 @@ const viewportCrop = {x: 0, y: 0, width: 800, height: 600, viewport_width: 800, 
 async function harness({windows = [], grant = true, privateAccess = false, ignoreDocumentTarget = false,
   getAll, nativeMessage, checkPrivate, pageResult, captureImage, operationChangedDocument = false,
   captureEvent, redirect, createdRedirect, qualificationEvent, qualificationThrows = false, checkGrant, focusPageSignal = "valid", initiallySelected = true,
-  personal = false, delayedWindowCreated = false} = {}) {
+  personal = false, delayedWindowCreated = false, refuseFocus = false} = {}) {
   let scripts = 0, creates = 0, closes = 0, focuses = 0, captures = 0;
   const windowCreates = [];
   let frameId = documentId;
@@ -127,7 +127,7 @@ async function harness({windows = [], grant = true, privateAccess = false, ignor
         if (qualificationEvent === "focus") onFocusChanged.fire(10);
         return created;
       },
-      update: async () => { focuses++; windows = [{...window(), focused: true}]; onFocusChanged.fire(); }},
+      update: async () => { focuses++; if (refuseFocus) return; windows = [{...window(), focused: true}]; onFocusChanged.fire(); }},
     webNavigation: {onBeforeNavigate: listener, onCommitted,
       getFrame: async ({tabId}) => ({url: window()?.tabs.find(tab => tab.id === tabId)?.url, documentId: frameId,
         parentFrameId: -1, errorOccurred: false})},
@@ -960,6 +960,17 @@ test("foreground open is explicit, unowned and never creates a window", async ()
   assert.equal(result.created, true);
   assert.equal(result.ownership, undefined);
   assert.equal(browser.counters().focuses, 1);
+});
+
+test("unconfirmed foreground open and activate report only a fixed reason code", async () => {
+  const browser = await harness({windows: windowWithTab().map(window => ({...window, focused: false})), refuseFocus: true});
+  const opened = await browser.call("front_open", {url: "https://example.org/"});
+  assert.deepEqual(JSON.parse(JSON.stringify(opened)), {status: "action_unconfirmed", reason: "after_focus_window_not_focused"});
+  const ref = (await browser.call("list", {})).tabs[0].ref;
+  const activated = await browser.call("tab", {ref, expected_url: url, kind: "activate"});
+  assert.equal(activated.status, "action_unconfirmed");
+  assert.equal(activated.reason, "activate_window_not_focused");
+  assert.doesNotMatch(JSON.stringify([opened, activated]), /example\.|https?:/);
 });
 
 test("navigation never returns a redirected target capability", async () => {
