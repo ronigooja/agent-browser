@@ -609,6 +609,13 @@ class ServerTest(unittest.TestCase):
         self.assertEqual(self.clock.now - start, 12)
         self.assertEqual({call[1]["expected_url"] for call in self.chrome.calls if call[0] == "read"}, {URL})
 
+    def test_passive_challenge_returns_after_a_short_bound_instead_of_holding_the_server(self):
+        self.chrome.pages = [{"status": "passive_challenge"}] * 1000
+        start = self.clock.now
+        output = self.read()
+        self.assertEqual(output["status"], "passive_challenge")
+        self.assertLessEqual(self.clock.now - start, 21)
+
     def test_output_is_bounded_and_filters_links(self):
         self.chrome.pages = [{"status": "ok", "text": "😀" * 20000, "title": "a" * 501, "final_url": URL,
                               "private": "ignored", "links": [{"text": "bad", "url": "javascript:hello()"}] +

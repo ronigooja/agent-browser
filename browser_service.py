@@ -10,7 +10,8 @@ from browser_policy import (BROWSERS, MODES, POLICIES, QUERY_RETRY, READ_TEXT_LI
 
 REQUEST_TIMEOUT = 5
 CONTENT_TIMEOUT = 8
-PASSIVE_TIMEOUT = 600
+# The server handles one request at a time, so a passive challenge must not hold it for minutes.
+PASSIVE_TIMEOUT = 20
 SETTLE_TIME = 1.5
 TAB_LIMIT = 128
 BLOCKERS = {
