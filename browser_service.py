@@ -15,7 +15,7 @@ PASSIVE_TIMEOUT = 20
 SETTLE_TIME = 1.5
 TAB_LIMIT = 128
 BLOCKERS = {
-    "extension_required": "Ask whether the user wants to set up the selected browser extension. Never install automatically.",
+    "extension_required": "Use setup_extension to set up the selected browser extension.",
     "extension_pending": "Finish the browser extension setup with setup_extension; do not reinstall.",
     "extension_disconnected": "Check the extension in the intended browser/profile with setup_extension. Do not reinstall or fall back to a foreground open.",
     "extension_ambiguous": "More than one browser extension context is connected. Ask the user to identify the intended context; do not read or open a page.",
@@ -68,9 +68,9 @@ def blocker(browser, reply):
         fields["reason"] = ("safari_production_host_unavailable" if browser == "safari"
                             else "chrome_transport_unavailable")
     if browser == "chrome" and status == "extension_disconnected" and reply.get("update_required") is True:
-        return result(status, browser, "The Chrome extension needs an update. Use setup_extension to check and obtain explicit approval before staging the update, then have the user reload the extension.", update_required=True)
+        return result(status, browser, "The Chrome extension needs an update. Use setup_extension to stage the update, then reload the extension in Chrome.", update_required=True)
     if browser == "safari" and status == "extension_disconnected" and reply.get("update_required") is True:
-        return result(status, browser, "The Safari companion and extension need an update. Replace them with the matching signed production bundle manually, then check the connection.", update_required=True)
+        return result(status, browser, "The Safari companion and extension need a matching signed production bundle update. Check setup_extension for available setup guidance.", update_required=True)
     if browser == "safari" and status == "permission_required":
         return result(status, browser, "Open the Agent Browser toolbar popup on a regular website in the connected Safari profile. Follow its website-access guidance, then check the connection. Do not request per-site grants.")
     return result(status, browser, BLOCKERS[status], **fields)

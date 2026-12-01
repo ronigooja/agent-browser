@@ -411,6 +411,17 @@ test("page pins its document and does not confirm a changed action", async () =>
   assert.equal((await browser.request("page", {...payload, script: "alert(1)"})).status, "invalid_request");
 });
 
+test("page forwards click, press and submit to the page probe", async () => {
+  const browser = production([{id: 1, url: "https://example.com/", title: "Example"}]);
+  const ref = (await browser.request("list")).tabs[0].ref;
+  for (const [kind, fields] of [["click", {selector: "button"}], ["press", {key: "Delete"}], ["submit", {selector: "form"}]]) {
+    assert.equal((await browser.request("page", {ref, expected_url: browser.url, kind, ...fields})).status, "ok");
+    const options = browser.calls.execute.at(-1).args[0];
+    assert.equal(options.kind, kind);
+    for (const [key, value] of Object.entries(fields)) assert.equal(options[key], value);
+  }
+});
+
 test("explicit foreground open creates an active tab without cleanup ownership", async () => {
   const browser = production();
   const result = await browser.request("front_open", {url: browser.url});

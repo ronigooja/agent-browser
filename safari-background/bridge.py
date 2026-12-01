@@ -40,16 +40,16 @@ DEFAULT_BINARY = Path.home() / "Applications/AgentBrowserSafari.app/Contents/Mac
 
 
 def uninstall_plan():
-    """Manual guidance only. Transport or filesystem evidence cannot prove Safari removal."""
+    """Describe Safari UI guidance alongside automatic uninstall cleanup."""
     return {
-        "status": "manual_removal_required",
+        "status": "removal_guidance",
         "instructions": (
             "To clear the saved profile, choose Disconnect in the toolbar popup before uninstalling. "
             "In Safari > Settings > Extensions, select Agent Browser and click Uninstall. "
             "If Safari says the extension is part of AgentBrowserSafari, follow its Finder prompt to move the signed companion app to Trash. "
             "Return to Safari and verify Agent Browser is absent from every named profile where it was enabled. "
             "After removal, clear any obsolete AGENT_BROWSER_SAFARI_BINARY override from your MCP configuration. "
-            "A disconnected response does not verify removal. No files or Safari settings were changed."
+            "Automatic uninstall attempts companion cleanup; a disconnected response does not verify removal."
         ),
     }
 

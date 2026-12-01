@@ -924,6 +924,11 @@ test("passes only bounded declarative page operations to the packaged probe", as
   assert.equal(received.selector, "button");
   assert.equal(received.expectedURL, url);
   assert.equal(received.ref, undefined);
+  for (const [kind, fields] of [["click", {selector: "button"}], ["press", {key: "Delete"}], ["submit", {selector: "form"}]]) {
+    assert.equal((await browser.call("page", {ref, expected_url: url, kind, ...fields})).status, "login_required");
+    assert.equal(received.kind, kind);
+    for (const [key, value] of Object.entries(fields)) assert.equal(received[key], value);
+  }
 });
 
 test("discards a replaced document's result, and does not claim a mutation failed", async () => {

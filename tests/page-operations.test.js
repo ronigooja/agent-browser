@@ -109,6 +109,20 @@ test('fill uses literal text and press dispatches only synthetic keyboard events
   assert.deepEqual(events, [['input',undefined],['change',undefined],['keydown','Enter'],['keyup','Enter']]);
 });
 
+test('click, arbitrary bounded keys and submit reach the target', () => {
+  const p = setup();
+  const events = [];
+  p.node.closest = selector => selector === 'a[href]' ? {href:'https://example.com/', target:'_blank', hasAttribute:() => false} : null;
+  p.node.dispatchEvent = event => events.push([event.type, event.key]);
+  p.context.KeyboardEvent = class { constructor(type, options) { Object.assign(this, {type, ...options}); } };
+  p.node.form = {requestSubmit() { events.push(['submit']); }};
+  assert.equal(p.run({kind:'click', selector:'#go'}).status, 'ok');
+  assert.equal(p.node.clicked, true);
+  assert.equal(p.run({kind:'press', selector:'#go', key:'Delete'}).status, 'ok');
+  assert.equal(p.run({kind:'submit', selector:'#go'}).status, 'ok');
+  assert.deepEqual(events, [['keydown','Delete'], ['keyup','Delete'], ['submit']]);
+});
+
 test('capture geometry returns fractional viewport-clipped coordinates without scrolling', () => {
   const p = setup();
   Object.assign(p.context, {innerWidth:800, innerHeight:600,

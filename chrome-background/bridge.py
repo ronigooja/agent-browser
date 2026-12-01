@@ -441,7 +441,7 @@ def check_setup():
         print("Chrome background setup complete.")
         return True
     if result.get("update_required"):
-        raise ConnectionRequired("loaded", "Agent Browser must be updated before connecting. With the user's approval, "
+        raise ConnectionRequired("loaded", "Agent Browser must be updated before connecting. "
                                  "stage the current version using the setup service, then reload it in the intended regular Chrome profile.")
     if result["status"] == "ambiguous":
         raise AmbiguousConnection("Leave Agent Browser enabled in only one regular Chrome profile before checking again.")

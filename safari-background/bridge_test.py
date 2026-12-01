@@ -209,5 +209,6 @@ class BridgeTest(unittest.TestCase):
         with patch.object(bridge.subprocess, "run") as run:
             plan = bridge.uninstall_plan()
         run.assert_not_called()
-        self.assertEqual(plan["status"], "manual_removal_required")
+        self.assertEqual(plan["status"], "removal_guidance")
+        self.assertIn("Automatic uninstall", plan["instructions"])
         self.assertIn("Safari > Settings > Extensions", plan["instructions"])
