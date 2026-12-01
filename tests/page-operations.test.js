@@ -106,7 +106,42 @@ test('fill uses literal text and press dispatches only synthetic keyboard events
   assert.equal(p.run({kind:'fill', selector:'#go', text:'<b>文字</b>'}).status, 'ok');
   assert.equal(p.node.value, '<b>文字</b>');
   assert.equal(p.run({kind:'press', selector:'#go', key:'Enter'}).status, 'ok');
-  assert.deepEqual(events, [['input',undefined],['change',undefined],['keydown','Enter'],['keyup','Enter']]);
+  assert.deepEqual(events, [['input',undefined],['change',undefined],['keydown','Enter'],['keypress','Enter'],['keyup','Enter']]);
+});
+
+test('press after fill targets the filled input when the body remains active', () => {
+  const p = setup(), events = [];
+  p.document.activeElement = p.body;
+  p.node.matches = selector => selector.startsWith('textarea,');
+  p.node.focus = options => events.push(['focus', options.preventScroll]);
+  p.node.dispatchEvent = event => events.push([event.type, event.key, event.bubbles]);
+  p.context.Event = p.context.KeyboardEvent = class { constructor(type, options) { Object.assign(this, {type, ...options}); } };
+  assert.equal(p.run({kind:'fill', selector:'#go', text:'moonrise'}).status, 'ok');
+  assert.equal(p.run({kind:'press', key:'Enter'}).status, 'ok');
+  assert.deepEqual(events.slice(2), [['focus',true], ['keydown','Enter',true], ['keypress','Enter',true], ['keyup','Enter',true]]);
+});
+
+test('explicit press target overrides the active element and emits character keypress', () => {
+  const p = setup(), events = [];
+  p.document.activeElement = p.body;
+  p.node.dispatchEvent = event => events.push(event.type);
+  p.context.KeyboardEvent = class { constructor(type, options) { Object.assign(this, {type, ...options}); } };
+  assert.equal(p.run({kind:'press', selector:'#go', key:'a'}).status, 'ok');
+  assert.deepEqual(events, ['keydown','keypress','keyup']);
+});
+
+test('press without a focused or remembered element is unavailable', () => {
+  const p = setup();
+  p.document.activeElement = p.body;
+  assert.equal(p.run({kind:'press', key:'Enter'}).status, 'action_unavailable');
+});
+
+test('press ignores a remembered element after disconnection', () => {
+  const p = setup();
+  p.document.activeElement = p.body;
+  assert.equal(p.run({kind:'click', selector:'#go'}).status, 'ok');
+  p.node.isConnected = false;
+  assert.equal(p.run({kind:'press', key:'Enter'}).status, 'action_unavailable');
 });
 
 test('click, arbitrary bounded keys and submit reach the target', () => {

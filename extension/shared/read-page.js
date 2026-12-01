@@ -214,6 +214,12 @@ function readPage(options) {
       return result('ok', {text:offset === 0 ? text.slice(0,4000) : '', links, next_offset, truncated:next_offset !== null || text.length > 4000});
     }
     if (kind === 'scroll' && !selector && !options.elementRef) return scroll(window);
+    const targetKey = '__agentBrowserPageOperationTarget';
+    let remembered = globalThis[targetKey];
+    if (remembered && (remembered.document !== document || !remembered.target.isConnected || remembered.target.ownerDocument !== document)) {
+      delete globalThis[targetKey];
+      remembered = null;
+    }
     let target;
     if (options.elementRef) {
       const store = globalThis.__agentBrowserPageOperationRefs;
@@ -224,7 +230,10 @@ function readPage(options) {
       if (found.error) return result('invalid_selector');
       target = found.nodes.find(visible);
       if (!target) return result('no_match');
-    } else if (kind === 'press') target = document.activeElement;
+    } else if (kind === 'press' && !hasSelector) {
+      target = document.activeElement;
+      if (!target || target === body || target === document.documentElement) target = remembered?.target;
+    }
     else return result('action_unavailable');
     if (!target) return result('action_unavailable');
     if (target.matches(':disabled,[aria-disabled="true"]')) return result('action_unavailable');
@@ -250,7 +259,9 @@ function readPage(options) {
     } else if (kind === 'press') {
       // Synthetic keyboard events do not invoke browser default actions.
       if (typeof options.key !== 'string' || !options.key.length || options.key.length > 32) return result('action_unavailable');
+      if (typeof target.focus === 'function') target.focus({preventScroll:true});
       target.dispatchEvent(new KeyboardEvent('keydown', {key:options.key,bubbles:true}));
+      if (options.key === 'Enter' || options.key.length === 1) target.dispatchEvent(new KeyboardEvent('keypress', {key:options.key,bubbles:true}));
       target.dispatchEvent(new KeyboardEvent('keyup', {key:options.key,bubbles:true}));
     } else if (kind === 'submit') {
       const form = target.tagName === 'FORM' ? target : target.form;
@@ -258,6 +269,9 @@ function readPage(options) {
       form.requestSubmit();
     } else if (kind === 'scroll') return scroll(target);
     else return result('action_unavailable');
+    if (kind === 'fill' || kind === 'select' || kind === 'click') {
+      Object.defineProperty(globalThis, targetKey, {value:{document, target}, configurable:true});
+    }
     return result('ok');
   }
   if (hasWaitSelector) {
