@@ -206,7 +206,8 @@ func run(_ request: [String: Any], id: String) throws -> [String: Any] {
                 if mutation, let instance, ["close", "tab", "page"].contains(operation) {
                     let ref = payload["ref"] as? String ?? ""
                     guard ref.lowercased().hasPrefix(instance.uuidString.lowercased() + ".") else {
-                        return response(operation == "close" ? "cleanup_instance_changed" : "target_changed")
+                        if operation == "close" { return response("cleanup_instance_changed") }
+                        return ["v": IPC.version, "id": id, "status": "target_changed", "reason": "host_instance_changed"]
                     }
                 }
                 if qualification { browserRequest["expires"] = leaseExpiry }

@@ -112,6 +112,14 @@ class BrowserOperationTest(unittest.TestCase):
         self.assertEqual((output["status"], output["reason"]), ("action_unconfirmed", "safari_not_frontmost"))
         self.assertEqual([name for name, _ in self.other.calls if name == "tab"], ["tab"])
 
+    def test_target_changed_names_the_python_side_cause(self):
+        stranger = "a" * 32
+        self.assertEqual(self.page("snapshot", stranger)["reason"], "tab_ref_not_held")
+        self.assertEqual(self.tabs("activate", tab_ref=stranger, approved=True)["reason"], "tab_ref_not_held")
+        ref = self.target()
+        self.backend.replies["page"] = {"status": "ok", "final_url": URL + "?other"}
+        self.assertEqual(self.page("snapshot", ref)["reason"], "final_url_differs")
+
     def test_target_changed_reports_only_allowlisted_reason(self):
         ref = self.target()
         for reason, expected in (("navigation_during_pin", True), ("https://secret.example/", False), (7, False)):

@@ -31,7 +31,7 @@ CHANGED_REASONS = frozenset((
     "pin_lost_before_run", "page_reported_change",
     "tab_removed", "tab_replaced", "tab_detached", "tab_attached", "document_replaced", "tab_window_changed",
     "navigation_unpinned", "closed_by_tool", "other", "selection_reset", "binding_revision_changed", "profile_changed",
-    "extension_reloaded",
+    "extension_reloaded", "tab_ref_not_held", "final_url_differs", "host_instance_changed",
 ))
 MANUAL_PAGE_ACTIONS = frozenset(("click", "press", "submit"))
 TAB_ACTIONS = ("list", "confirm", "open_background", "open_foreground", "navigate", "activate", "close")
@@ -263,7 +263,7 @@ class BrowserOperations:
         token = args["tab_ref"]
         target = self.targets.get(token, scope)
         if target is None or target.browser != browser:
-            return self.fail(browser, "target_changed")
+            return self.fail(browser, "target_changed", reason="tab_ref_not_held")
         reply = request(browser, "tab", {"ref": target.tab.ref, "expected_url": target.tab.url, "kind": action,
                                          **({"url": args["url"]} if action == "navigate" else {})})
         if action in ("navigate", "close"):
@@ -289,7 +289,7 @@ class BrowserOperations:
         browser = args["browser"]
         target = self.targets.get(args["tab_ref"], scope)
         if target is None or target.browser != browser:
-            return self.fail(browser, "target_changed"), None
+            return self.fail(browser, "target_changed", reason="tab_ref_not_held"), None
         def request(operation, payload, timeout=REQUEST_TIMEOUT):
             return self.service.request(browser, operation, payload, timeout)
 
@@ -302,7 +302,7 @@ class BrowserOperations:
                 return self.fail(browser, "capture_unavailable"), None
             return self.failed_reply(browser, reply), None
         if reply.get("final_url") != target.tab.url:
-            return self.fail(browser, "target_changed"), None
+            return self.fail(browser, "target_changed", reason="final_url_differs"), None
         if "selector" in args and "crop" not in reply:
             return self.fail(browser, "capture_geometry_unavailable"), None
         try:
@@ -339,7 +339,7 @@ class BrowserOperations:
             raise ValueError("Wait for a selector to be visible or hidden, or for literal text.")
         target = self.targets.get(args["tab_ref"], scope)
         if target is None or target.browser != browser:
-            return self.fail(browser, "target_changed")
+            return self.fail(browser, "target_changed", reason="tab_ref_not_held")
         payload = {"ref": target.tab.ref, "expected_url": target.tab.url, "kind": action}
         payload.update({"elementRef" if key == "element_ref" else key: args[key]
                         for key in PAGE_FIELDS[action] if key in args})
@@ -352,7 +352,8 @@ class BrowserOperations:
             status = reply["status"]
             if status == "ok":
                 if reply.get("final_url") != target.tab.url:
-                    return self.fail(browser, "action_unconfirmed" if action in PAGE_WRITES else "target_changed")
+                    return self.fail(browser, "action_unconfirmed" if action in PAGE_WRITES else "target_changed",
+                                     reason="final_url_differs")
                 fields = ("title", "ready_state", "challenge", "text", "links", "html", "elements", "truncated",
                           "next_offset", "matched", "performed", "action")
                 scroll = reply.get("scroll")
