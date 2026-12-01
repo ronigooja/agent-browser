@@ -23,6 +23,13 @@ UNCONFIRMED_REASONS = frozenset((
     "after_focus_url_differs", "exception", "activate_tab_not_active", "activate_window_not_focused",
     "activate_after_focus_changed", "safari_not_frontmost",
 ))
+# Fixed diagnostic codes from Safari's document pin for target_changed; never URLs or page content.
+CHANGED_REASONS = frozenset((
+    "tab_address_differs", "tab_not_found", "ref_unknown", "frame_address_differs", "document_not_original",
+    "selection_changed", "ref_replaced", "navigation_during_pin", "document_untrusted_on_recheck",
+    "document_id_changed", "pin_lost_after", "document_untrusted_after", "document_id_changed_after",
+    "pin_lost_before_run", "page_reported_change",
+))
 MANUAL_PAGE_ACTIONS = frozenset(("click", "press", "submit"))
 TAB_ACTIONS = ("list", "confirm", "open_background", "open_foreground", "navigate", "activate", "close")
 PAGE_ERRORS = {**PAGE_MESSAGES,
@@ -54,7 +61,8 @@ class BrowserOperations:
         if write and status in ("timeout", "browser_error", "response_too_large", "open_unconfirmed"):
             status = "action_unconfirmed"
         if status in PAGE_ERRORS:
-            extra = {"reason": reason} if status == "action_unconfirmed" and reason in UNCONFIRMED_REASONS else {}
+            allowed = UNCONFIRMED_REASONS if status == "action_unconfirmed" else CHANGED_REASONS if status == "target_changed" else ()
+            extra = {"reason": reason} if reason in allowed else {}
             message = PAGE_ERRORS[status]
             if extra.get("reason") == "safari_not_frontmost":
                 message = ("The tab may have opened or become active, but Safari did not become the frontmost app, "

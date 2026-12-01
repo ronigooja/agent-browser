@@ -219,14 +219,15 @@ async function currentTab(entry) {
 }
 
 const observed = tab => httpURL(tab?.pendingUrl ?? tab?.url);
-const changed = url => ({status: "target_changed", ...(url ? {final_url: url.href} : {})});
+// `reason` is a fixed diagnostic code only; never a URL, title or page content.
+const changed = (url, reason) => ({status: "target_changed", ...(url ? {final_url: url.href} : {}), ...(reason ? {reason} : {})});
 function boundary(tab, expected, committedOnly = false) {
   if (committedOnly && tab && (tab.pendingUrl !== undefined ||
       (!tab.discarded && (tab.url === undefined || tab.url === "" || tab.url === "about:blank")))) {
     return {status: "page_loading"};
   }
   const url = observed(tab);
-  if (url?.href !== expected) return changed(url);
+  if (url?.href !== expected) return changed(url, tab ? "tab_address_differs" : "tab_not_found");
   if (tab.pendingUrl !== undefined || tab.discarded === true || tab.status === "loading" || httpURL(tab.url)?.href !== expected) {
     return {status: "page_loading", final_url: expected};
   }
@@ -261,14 +262,14 @@ async function pinDocument({ref, expected_url}, expires, committedOnly = false) 
   const unavailable = {status: "read_unavailable", final_url: expected};
   if (!browser.scripting?.executeScript || !beforeNavigate?.addListener || !committed?.addListener || !removed?.addListener) return unavailable;
   const entry = refs.get(ref);
-  if (!entry) return changed();
+  if (!entry) return changed(undefined, "ref_unknown");
   const navigation = entry.navigation;
   const mismatch = boundary(await currentTab(entry), expected, committedOnly);
   if (mismatch) return mismatch;
   const frame = await topDocument(entry.id);
-  if (frame?.url && frame.url !== expected) return changed(httpURL(frame.url));
+  if (frame?.url && frame.url !== expected) return changed(httpURL(frame.url), "frame_address_differs");
   if (!trustedDocument(frame, expected)) return unavailable;
-  if (entry.personalReadDocument && entry.personalReadDocument !== frame.documentId) return changed();
+  if (entry.personalReadDocument && entry.personalReadDocument !== frame.documentId) return changed(undefined, "document_not_original");
   if (await originAllowed(expected) !== true) return unavailable;
   if (expired(expires)) return {status: "timeout"};
 
@@ -290,8 +291,11 @@ async function pinDocument({ref, expected_url}, expires, committedOnly = false) 
   const currentMismatch = boundary(current, expected, committedOnly);
   if (currentMismatch) return currentMismatch;
   const pin = await topDocument(entry.id);
-  if (selection !== selectionEpoch || refs.get(ref) !== entry || entry.navigation !== navigation || !trustedDocument(pin, expected) ||
-      pin.documentId !== frame.documentId) return changed();
+  if (selection !== selectionEpoch) return changed(undefined, "selection_changed");
+  if (refs.get(ref) !== entry) return changed(undefined, "ref_replaced");
+  if (entry.navigation !== navigation) return changed(undefined, "navigation_during_pin");
+  if (!trustedDocument(pin, expected)) return changed(undefined, "document_untrusted_on_recheck");
+  if (pin.documentId !== frame.documentId) return changed(undefined, "document_id_changed");
   if (expired(expires)) return {status: "timeout"};
   return {entry, tab: current, expected, frame, selection, navigation, expires, script, committedOnly};
 }
@@ -309,8 +313,9 @@ async function checkPin(pin) {
   if (mismatch) return mismatch;
   const post = await topDocument(entry.id);
   if (expired(expires)) return {status: "timeout"};
-  if (!stillPinned(pin) || !trustedDocument(post, expected) ||
-      post.documentId !== frame.documentId) return changed(httpURL(post?.url));
+  if (!stillPinned(pin)) return changed(httpURL(post?.url), "pin_lost_after");
+  if (!trustedDocument(post, expected)) return changed(httpURL(post?.url), "document_untrusted_after");
+  if (post.documentId !== frame.documentId) return changed(httpURL(post?.url), "document_id_changed_after");
   return {tab};
 }
 
@@ -335,7 +340,7 @@ async function runPage(pin, options) {
   const {script, frame, expected, entry} = pin;
   const unavailable = {status: "read_unavailable", final_url: expected};
   if (typeof agentBrowserPageOperation !== "function") return unavailable;
-  if (!stillPinned(pin)) return changed();
+  if (!stillPinned(pin)) return changed(undefined, "pin_lost_before_run");
   const mutation = pageWrites.has(options.kind);
   // An interaction might adopt a previously owned tab even when its outcome cannot be proved.
   if (mutation) delete entry.ownership;
@@ -346,7 +351,7 @@ async function runPage(pin, options) {
     const result = pinnedResult(results, frame);
     if (!pageStatuses.has(result?.status)) return mutation ? actionUnconfirmed : unavailable;
     if (result.status === "target_changed" || result.final_url !== expected) {
-      return mutation ? actionUnconfirmed : changed(httpURL(result.final_url));
+      return mutation ? actionUnconfirmed : changed(httpURL(result.final_url), "page_reported_change");
     }
     return result;
   } catch (_) { return mutation ? actionUnconfirmed : unavailable; }
