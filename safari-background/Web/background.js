@@ -445,8 +445,8 @@ async function tabOperation(data, expires) {
       if (selected.tab?.active !== true || !stillPinned(pin)) return unconfirmedBecause("activate_tab_not_active");
       await browser.windows.update(entry.window, {focused: true});
       const after = await checkPin(pin);
-      if (after.tab?.windowFocused !== true) return unconfirmedBecause("activate_window_not_focused");
-      if (after.tab.active !== true || !stillPinned(pin)) return unconfirmedBecause("activate_after_focus_changed");
+      // Window focus inside Safari is not system focus; the native host requests and verifies the latter.
+      if (after.tab?.active !== true || !stillPinned(pin)) return unconfirmedBecause("activate_after_focus_changed");
       return {status: "ok", tab: describe(after.tab, httpURL(expected))};
     }
     await browser.tabs.remove(entry.id);
@@ -717,7 +717,8 @@ async function frontOpen({url}, expires) {
     const after = await currentTab(entry);
     if (await setupStatus() !== "ok" || selection !== selectionEpoch || refs.get(entry.ref) !== entry || expired(expires)) return unconfirmedBecause("epoch_or_expired_after_focus");
     if (after?.active !== true) return unconfirmedBecause("after_focus_tab_inactive");
-    if (after.windowFocused !== true) return unconfirmedBecause("after_focus_window_not_focused");
+    // windows.update only focuses Safari's own window; it cannot make Safari the frontmost app. The native host
+    // makes that request next and still refuses to confirm unless Safari really is frontmost.
     if (observed(after)?.href !== target.href) return unconfirmedBecause("after_focus_url_differs");
     return {status: "ok", tab: describe(after, target), created: true};
   } catch (_) { return unconfirmedBecause("exception"); }

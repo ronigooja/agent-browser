@@ -1003,15 +1003,22 @@ test("foreground open stops at once on a different committed address", async () 
   assert.equal(browser.counters().focuses, 0);
 });
 
-test("unconfirmed foreground open and activate report only a fixed reason code", async () => {
+test("foreground open and activate leave system focus to the native host", async () => {
+  // Safari's window focus API cannot raise the app itself; the host requests that and refuses to confirm without it.
   const browser = await harness({windows: windowWithTab().map(window => ({...window, focused: false})), refuseFocus: true});
   const opened = await browser.call("front_open", {url: "https://example.org/"});
-  assert.deepEqual(JSON.parse(JSON.stringify(opened)), {status: "action_unconfirmed", reason: "after_focus_window_not_focused"});
-  const ref = (await browser.call("list", {})).tabs[0].ref;
+  assert.equal(opened.status, "ok");
+  assert.equal(opened.created, true);
+  const ref = (await browser.call("list", {})).tabs.find(tab => tab.url === url).ref;
   const activated = await browser.call("tab", {ref, expected_url: url, kind: "activate"});
-  assert.equal(activated.status, "action_unconfirmed");
-  assert.equal(activated.reason, "activate_window_not_focused");
-  assert.doesNotMatch(JSON.stringify([opened, activated]), /example\.|https?:/);
+  assert.equal(activated.status, "ok");
+});
+
+test("unconfirmed foreground open reports only a fixed reason code", async () => {
+  const browser = await harness({windows: windowWithTab(), blankReads: 1, committedAddress: "https://example.net/"});
+  const opened = await browser.call("front_open", {url: "https://example.org/"});
+  assert.deepEqual(JSON.parse(JSON.stringify(opened)), {status: "action_unconfirmed", reason: "created_tab_url_differs"});
+  assert.doesNotMatch(JSON.stringify(opened), /example\.|https?:/);
 });
 
 test("navigation never returns a redirected target capability", async () => {
