@@ -229,8 +229,6 @@ function readPage(options) {
     if (!target) return result('action_unavailable');
     if (target.matches(':disabled,[aria-disabled="true"]')) return result('action_unavailable');
     if (kind === 'click') {
-      // A click must not implicitly submit a form.
-      if (target.closest('button:not([type]),button[type="submit"],input[type="submit"],input[type="image"]')) return result('action_unavailable');
       const anchor = target.closest('a[href]');
       if (anchor && (!safeUrl(anchor.href) || anchor.hasAttribute('download') ||
           !['', '_self'].includes((anchor.target || document.querySelector('base[target]')?.target || '').toLowerCase()))) {

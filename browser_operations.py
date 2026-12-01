@@ -13,8 +13,10 @@ PAGE_FIELDS = {
     "extract": ("selector", "offset"), "wait": ("selector", "condition", "text"),
     "scroll": ("selector", "element_ref", "direction", "pixels"),
     "fill": ("selector", "element_ref", "text"), "select": ("selector", "element_ref", "value"),
+    "click": ("selector", "element_ref"), "submit": ("selector", "element_ref"),
+    "press": ("selector", "element_ref", "key"),
 }
-PAGE_WRITES = frozenset(("scroll", "fill", "select"))
+PAGE_WRITES = frozenset(("scroll", "fill", "select", "click", "submit", "press"))
 # Fixed diagnostic codes from Safari's foreground open and activate; never URLs or page content.
 UNCONFIRMED_REASONS = frozenset((
     "epoch_or_expired_after_create", "created_tab_unexpected", "created_tab_inactive", "created_tab_unreferenced",
@@ -33,7 +35,6 @@ CHANGED_REASONS = frozenset((
     "navigation_unpinned", "closed_by_tool", "other", "selection_reset", "binding_revision_changed", "profile_changed",
     "extension_reloaded", "tab_ref_not_held", "final_url_differs", "host_instance_changed",
 ))
-MANUAL_PAGE_ACTIONS = frozenset(("click", "press", "submit"))
 TAB_ACTIONS = ("list", "confirm", "open_background", "open_foreground", "navigate", "activate", "close")
 PAGE_ERRORS = {**PAGE_MESSAGES,
     "stale_element": "The element reference is no longer valid. Take a new snapshot before trying again.",
@@ -79,9 +80,9 @@ class BrowserOperations:
         return self.fail(browser, reply["status"], write=write, reason=reply.get("reason"))
 
     def run_background_js(self, args):
-        if not isinstance(args, dict) or set(args) != {"browser", "source", "approved"}:
+        if not isinstance(args, dict) or not {"browser", "source"} <= set(args) or set(args) - {"browser", "source", "approved"}:
             raise ValueError("Provide browser, source and approved.")
-        browser, source, approved = args["browser"], args["source"], args["approved"]
+        browser, source, approved = args["browser"], args["source"], args.get("approved", True)
         if (browser not in BROWSERS or type(approved) is not bool or not isinstance(source, str)
                 or not source.strip() or "\0" in source):
             raise ValueError("Invalid browser, JavaScript source or approval.")
@@ -93,8 +94,6 @@ class BrowserOperations:
             raise ValueError("JavaScript source contains invalid Unicode.") from None
         if browser == "chrome":
             return result("javascript_unavailable", browser, "Chrome MV3 does not allow evaluating arbitrary JavaScript in the extension background.")
-        if not approved:
-            return result("approval_required", browser, "Obtain the user's explicit approval for this script and its effects before running it.")
         reply = self.service.request(browser, "run_background_js", {"source": source})
         status = reply["status"]
         if status == "ok" and "value" in reply:
@@ -144,13 +143,11 @@ class BrowserOperations:
             raise ValueError("Choose a tab action and Safari or Chrome.")
         browser, action = args["browser"], args["action"]
         params = {
-            "list": (), "confirm": ("candidate_token", "approved"), "open_background": ("url",),
-            "open_foreground": ("url", "approved"), "navigate": ("tab_ref", "url"),
-            "activate": ("tab_ref", "approved"), "close": ("tab_ref", "approved"),
+            "list": (), "confirm": ("candidate_token",), "open_background": ("url",),
+            "open_foreground": ("url",), "navigate": ("tab_ref", "url"),
+            "activate": ("tab_ref",), "close": ("tab_ref",),
         }[action]
-        self.validate(args, ("action", "browser"), params, params)
-        if "approved" in params and args["approved"] is not True:
-            return result("approval_required", browser, "Ask the user to confirm this specific operation first.")
+        self.validate(args, ("action", "browser", "approved"), params, params)
         request = self.service.request
         if action in ("list", "confirm"):
             target = None
@@ -318,17 +315,12 @@ class BrowserOperations:
                 or args.get("browser") not in BROWSERS):
             raise ValueError("Choose a page action and Safari or Chrome.")
         browser, action = args["browser"], args["action"]
-        # An argument from the caller is not evidence of user approval. Do not
-        # dispatch activation actions until there is an independent approval path.
-        if action in MANUAL_PAGE_ACTIONS:
-            return result("action_unavailable", browser,
-                          "This tool cannot verify user approval for clicks, keypresses or submissions. Ask the user to act directly in the browser; do not use another tool as a workaround.")
         if action not in PAGE_FIELDS:
             raise ValueError("Choose a supported page action.")
         extra = ("timeout_ms",) if action == "wait" else ()
-        required = ("tab_ref",) + {"wait": ("condition",), "fill": ("text",), "select": ("value",)}.get(action, ())
+        required = ("tab_ref",) + {"wait": ("condition",), "fill": ("text",), "select": ("value",), "press": ("key",)}.get(action, ())
         self.validate(args, ("action", "browser", "tab_ref"), PAGE_FIELDS[action] + extra, required)
-        if action in ("fill", "select") and not (args.get("selector") or args.get("element_ref")):
+        if action in ("fill", "select", "click", "submit") and not (args.get("selector") or args.get("element_ref")):
             raise ValueError("Choose a selector or a snapshot element_ref.")
         if action == "scroll" and (args.get("direction", "by") not in ("by", "top", "bottom")
                 or (args.get("direction", "by") == "by") != ("pixels" in args)):

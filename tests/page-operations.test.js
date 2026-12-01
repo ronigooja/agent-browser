@@ -63,7 +63,7 @@ test('wait, invalid selectors and implicit submit are constrained', () => {
   assert.equal(p.run({kind:'wait', condition:'hidden', selector:'#missing'}).status, 'ok');
   assert.equal(p.run({kind:'click', selector:'['}).status, 'invalid_selector');
   p.node.submit = true;
-  assert.equal(p.run({kind:'click', selector:'#go'}).status, 'action_unavailable');
+  assert.equal(p.run({kind:'click', selector:'#go'}).status, 'ok');
 });
 
 test('clean HTML never serializes attributes, hidden children or scripts', () => {

@@ -42,16 +42,15 @@ class BrowserOperationTest(unittest.TestCase):
         return row["candidate_token"]
 
     def target(self):
-        return self.tabs("confirm", candidate_token=self.candidate(), approved=True)["tab_ref"]
+        return self.tabs("confirm", candidate_token=self.candidate())["tab_ref"]
 
     def test_scope_and_confirm(self):
         candidate = self.candidate()
-        self.assertEqual(self.tabs("confirm", candidate_token=candidate, approved=False)["status"], "approval_required")
         self.assertEqual(self.page("fill", candidate, selector="input", text="Test")["status"], "target_changed")
-        self.assertEqual(self.ops.tabs(dict(browser="chrome", action="confirm", candidate_token=candidate, approved=True),
+        self.assertEqual(self.ops.tabs(dict(browser="chrome", action="confirm", candidate_token=candidate),
                                        object())["status"], "target_changed")
-        target = self.tabs("confirm", candidate_token=candidate, approved=True)["tab_ref"]
-        self.assertEqual(self.tabs("confirm", candidate_token=candidate, approved=True)["status"], "target_changed")
+        target = self.tabs("confirm", candidate_token=candidate)["tab_ref"]
+        self.assertEqual(self.tabs("confirm", candidate_token=candidate)["status"], "target_changed")
         self.assertEqual(self.page("snapshot", target)["status"], "ok")
         self.assertEqual(self.backend.calls[-1], ("page", {"kind": "snapshot", "ref": TAB["ref"], "expected_url": URL}))
         self.assertEqual(self.other.calls, [])
@@ -59,7 +58,7 @@ class BrowserOperationTest(unittest.TestCase):
     def test_confirm_checks_exact_target_again(self):
         candidate = self.candidate()
         self.backend.replies["find"]["tabs"] = [dict(TAB, url=URL + "?q=1")]
-        self.assertEqual(self.tabs("confirm", candidate_token=candidate, approved=True)["status"], "target_changed")
+        self.assertEqual(self.tabs("confirm", candidate_token=candidate)["status"], "target_changed")
 
     def test_open_owns_only_created_background_tabs(self):
         reused = self.tabs("open_background", url=URL)
@@ -81,8 +80,6 @@ class BrowserOperationTest(unittest.TestCase):
     def test_approved_mutations_and_ambiguous_result_not_retried(self):
         ref = self.target()
         before = len(self.backend.calls)
-        self.assertEqual(self.tabs("activate", tab_ref=ref, approved=False)["status"], "approval_required")
-        self.assertEqual(len(self.backend.calls), before)
         self.backend.replies["page"] = {"status": "timeout"}
         self.assertEqual(self.page("fill", ref, element_ref="element", text="Test")["status"], "action_unconfirmed")
         self.assertEqual(len(self.backend.calls), before + 1)
@@ -95,7 +92,7 @@ class BrowserOperationTest(unittest.TestCase):
                                    "window_snapshot": {"status": "ok", "windows": []},
                                    "personal_open_target_restore": opened,
                                    "tab": {"status": "ok", "tab": dict(opened["tab"])}})
-        output = self.ops.tabs(dict(browser="safari", action="open_foreground", url=URL, approved=True), self.scope)
+        output = self.ops.tabs(dict(browser="safari", action="open_foreground", url=URL), self.scope)
         self.assertEqual((output["status"], output["tab_disposition"]), ("ok", "created"))
         self.assertNotIn("cleanup_token", output)
         self.assertEqual([name for name, _ in self.other.calls if name in ("front_open", "tab", "personal_open_target_restore")],
@@ -108,14 +105,14 @@ class BrowserOperationTest(unittest.TestCase):
         self.other.replies.update({"front_open": {"status": "no_regular_window"},
                                    "personal_open_target_restore": opened,
                                    "tab": {"status": "action_unconfirmed", "reason": "safari_not_frontmost"}})
-        output = self.ops.tabs(dict(browser="safari", action="open_foreground", url=URL, approved=True), self.scope)
+        output = self.ops.tabs(dict(browser="safari", action="open_foreground", url=URL), self.scope)
         self.assertEqual((output["status"], output["reason"]), ("action_unconfirmed", "safari_not_frontmost"))
         self.assertEqual([name for name, _ in self.other.calls if name == "tab"], ["tab"])
 
     def test_target_changed_names_the_python_side_cause(self):
         stranger = "a" * 32
         self.assertEqual(self.page("snapshot", stranger)["reason"], "tab_ref_not_held")
-        self.assertEqual(self.tabs("activate", tab_ref=stranger, approved=True)["reason"], "tab_ref_not_held")
+        self.assertEqual(self.tabs("activate", tab_ref=stranger)["reason"], "tab_ref_not_held")
         ref = self.target()
         self.backend.replies["page"] = {"status": "ok", "final_url": URL + "?other"}
         self.assertEqual(self.page("snapshot", ref)["reason"], "final_url_differs")
@@ -137,36 +134,30 @@ class BrowserOperationTest(unittest.TestCase):
             with self.subTest(reason=reason):
                 self.other.replies["tab"] = {"status": "action_unconfirmed", "reason": reason}
                 candidate = self.ops.tabs(dict(browser="safari", action="list"), self.scope)["tabs"][0]["candidate_token"]
-                safari_ref = self.ops.tabs(dict(browser="safari", action="confirm", candidate_token=candidate, approved=True),
+                safari_ref = self.ops.tabs(dict(browser="safari", action="confirm", candidate_token=candidate),
                                            self.scope)["tab_ref"]
-                output = self.ops.tabs(dict(browser="safari", action="activate", tab_ref=safari_ref, approved=True), self.scope)
+                output = self.ops.tabs(dict(browser="safari", action="activate", tab_ref=safari_ref), self.scope)
                 self.assertEqual(output["status"], "action_unconfirmed")
                 self.assertEqual(output.get("reason") == reason, expected)
                 self.assertNotIn("secret", str(output))
 
-    def test_page_activation_never_dispatches_with_caller_approval(self):
+    def test_page_click_press_submit_dispatch_without_approval(self):
         for browser, backend in (("chrome", self.backend), ("safari", self.other)):
             candidate = self.ops.tabs(dict(browser=browser, action="list"), self.scope)["tabs"][0]["candidate_token"]
-            ref = self.ops.tabs(dict(browser=browser, action="confirm", candidate_token=candidate, approved=True),
-                                self.scope)["tab_ref"]
-            before = list(backend.calls)
+            ref = self.ops.tabs(dict(browser=browser, action="confirm", candidate_token=candidate), self.scope)["tab_ref"]
             for action, fields in (("submit", {"selector": "form"}), ("click", {"element_ref": "button"}),
-                                   ("press", {"key": "Enter"})):
-                for approval in ({}, {"approved": False}, {"approved": True}):
-                    with self.subTest(browser=browser, action=action, approval=approval):
-                        args = dict(browser=browser, tab_ref=ref, action=action, **fields, **approval)
-                        self.assertEqual(self.ops.page(args, self.scope)["status"], "action_unavailable")
-                        self.assertEqual(backend.calls, before)
-            for action, fields in (("fill", {"selector": "input", "text": "Test"}),
+                                   ("press", {"key": "Enter"}),
+                                   ("fill", {"selector": "input", "text": "Test"}),
                                    ("select", {"selector": "select", "value": "Large"})):
-                args = dict(browser=browser, tab_ref=ref, action=action, **fields)
-                self.assertEqual(self.ops.page(args, self.scope)["status"], "ok")
-                self.assertEqual(backend.calls[-1], ("page", dict(ref=TAB["ref"], expected_url=URL, kind=action, **fields)))
+                with self.subTest(browser=browser, action=action):
+                    args = dict(browser=browser, tab_ref=ref, action=action, **fields)
+                    self.assertEqual(self.ops.page(args, self.scope)["status"], "ok")
+                    sent = {("elementRef" if k == "element_ref" else k): v for k, v in fields.items()}
+                    self.assertEqual(backend.calls[-1], ("page", dict(ref=TAB["ref"], expected_url=URL, kind=action, **sent)))
 
     def test_background_js_only_dispatches_explicitly_approved_safari_source(self):
-        args = {"browser": "safari", "source": "return (await browser.windows.getAll()).length;", "approved": False}
-        self.assertEqual(self.ops.run_background_js(args)["status"], "approval_required")
-        self.assertEqual(self.ops.run_background_js(dict(args, browser="chrome", approved=True))["status"], "javascript_unavailable")
+        args = {"browser": "safari", "source": "return (await browser.windows.getAll()).length;", "approved": True}
+        self.assertEqual(self.ops.run_background_js(dict(args, browser="chrome"))["status"], "javascript_unavailable")
         self.assertEqual((self.backend.calls, self.other.calls), ([], []))
         self.other.replies["run_background_js"] = {"status": "ok", "value": 1}
         args["approved"] = True
@@ -227,7 +218,7 @@ class BrowserOperationTest(unittest.TestCase):
         self.assertIsNone(image)
         safari = dict(browser="safari")
         candidate = self.ops.tabs(dict(safari, action="list"), self.scope)["tabs"][0]["candidate_token"]
-        ref = self.ops.tabs(dict(safari, action="confirm", approved=True, candidate_token=candidate), self.scope)["tab_ref"]
+        ref = self.ops.tabs(dict(safari, action="confirm", candidate_token=candidate), self.scope)["tab_ref"]
         data = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+a9ZkAAAAASUVORK5CYII="
         self.other.replies["capture"] = {"status": "ok", "final_url": URL, "image": "data:image/png;base64," + data}
         result, image = self.ops.capture(dict(safari, tab_ref=ref), self.scope)

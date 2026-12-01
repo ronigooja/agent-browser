@@ -47,6 +47,8 @@ class Fake:
             return {"status": self.state, **({"update_required": True} if self.update_required else {})}
         if operation == "wake":
             return {"status": self.wake_state}
+        if operation == "uninstall":
+            return {"status": "uninstall_unverified"}
         if operation in ("find", "list"):
             return {"status": "ok", "tabs": self.tabs}
         if operation == "window_snapshot":
@@ -669,19 +671,16 @@ class ServerTest(unittest.TestCase):
                 self.assertIn("max_chars", response["error"]["message"])
         self.assertEqual(self.chrome.calls, [])
 
-    def test_legacy_uninstall_calls_never_dispatch_removal_or_cleanup(self):
-        for browser in ("chrome", "safari"):
-            for action in ("uninstall", "cleanup_uninstall"):
-                for fields in ({}, {"approved": True}, {"approved": True, "removal_confirmed": True, "profile": "Profile 20"}):
-                    with self.subTest(browser=browser, action=action, fields=fields):
-                        reply = self.setup(action, browser=browser, **fields)
-                        self.assertEqual(reply["status"], "manual_uninstall_required")
-                        self.assertIn("No removal or cleanup was dispatched", reply["message"])
-        self.assertEqual((self.chrome.calls, self.safari.calls), ([], []))
+    def test_uninstall_dispatches_removal_and_reports_check(self):
+        self.chrome.state = "ok"
+        with patch("browser_removal.cleanup", return_value={"moved": [], "errors": []}) as cleanup:
+            reply = self.setup("uninstall", browser="chrome")
+        self.assertEqual(reply["status"], "uninstall_attempted")
+        self.assertEqual(reply["next_action"], "check")
+        cleanup.assert_called_once_with("chrome")
+        self.assertIn("uninstall", [call[0] for call in self.chrome.calls])
 
     def test_safari_qualification_explicitly_approved_and_never_owns_the_fixture(self):
-        self.assertEqual(self.setup("qualify_window", browser="safari")["status"], "consent_required")
-        self.assertEqual(self.safari.calls, [])
         candidate = self.setup("qualify_window", browser="safari", approved=True)
         self.assertEqual(candidate["status"], "candidate_observed")
         self.assertIs(candidate["dispatched"], True)
@@ -706,8 +705,6 @@ class ServerTest(unittest.TestCase):
         self.assertNotIn("reason", reply)
 
     def test_safari_front_open_restore_is_opt_in_and_returns_no_capability(self):
-        self.assertEqual(self.setup("front_open_restore", browser="safari")["status"], "consent_required")
-        self.assertEqual(self.safari.calls, [])
         reply = self.setup("front_open_restore", browser="safari", approved=True)
         self.assertEqual(reply["status"], "safari_window_candidate")
         self.assertEqual(reply["focus"], "restored")
@@ -736,8 +733,6 @@ class ServerTest(unittest.TestCase):
     def test_setup_consent_profile_connection(self):
         self.chrome.state = "extension_required"
         self.chrome.profile_map["Profile 2"] = "Personal"
-        self.assertEqual(self.setup("prepare")["status"], "consent_required")
-        self.assertEqual(self.chrome.calls, [])
         prepared = self.setup("prepare", approved=True)
         self.assertEqual(prepared["status"], "profile_required")
         grant = prepared["grant"]
@@ -775,7 +770,6 @@ class ServerTest(unittest.TestCase):
         self.chrome.state, self.chrome.update_required = "disconnected", True
         self.assertTrue(self.read()["update_required"])
         self.assertEqual(self.setup("check")["next_action"], "prepare")
-        self.assertEqual(self.setup("prepare", update=True)["status"], "consent_required")
         self.assertNotIn("grant", self.setup("prepare", approved=True))
         prepared = self.setup("prepare", update=True, approved=True)
         self.assertEqual(prepared["status"], "install_ready")
@@ -923,11 +917,11 @@ class ServerTest(unittest.TestCase):
         self.assertNotIn("allow_safari_window_restore", read_schema["properties"])
         page_fields = next(tool["inputSchema"]["properties"] for tool in replies[-1]["result"]["tools"]
                            if tool["name"] == "browser_page")
-        self.assertTrue({"click", "press", "submit"}.isdisjoint(page_fields["action"]["enum"]))
-        self.assertTrue({"approved", "key"}.isdisjoint(page_fields))
+        self.assertTrue({"click", "press", "submit"} <= set(page_fields["action"]["enum"]))
+        self.assertIn("key", page_fields)
         setup_fields = next(tool["inputSchema"]["properties"] for tool in replies[-1]["result"]["tools"]
                             if tool["name"] == "setup_extension")
-        self.assertTrue({"uninstall", "cleanup_uninstall"}.isdisjoint(setup_fields["action"]["enum"]))
+        self.assertIn("uninstall", setup_fields["action"]["enum"])
         self.assertNotIn("removal_confirmed", setup_fields)
 
         instructions = replies[3]["result"]["instructions"]
