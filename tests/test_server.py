@@ -675,10 +675,37 @@ class ServerTest(unittest.TestCase):
         self.chrome.state = "ok"
         with patch("browser_removal.cleanup", return_value={"moved": [], "errors": []}) as cleanup:
             reply = self.setup("uninstall", browser="chrome")
-        self.assertEqual(reply["status"], "uninstall_attempted")
+        self.assertEqual(reply["status"], "uninstalled")
         self.assertEqual(reply["next_action"], "check")
         cleanup.assert_called_once_with("chrome")
         self.assertIn("uninstall", [call[0] for call in self.chrome.calls])
+
+    def test_chrome_uninstall_retries_profile_veto_until_cleanup_succeeds(self):
+        veto = {"moved": [], "errors": ["Chrome still records Agent Browser in a profile; check removal before cleanup"]}
+        moved = [{"from": "install", "to": "trash"}]
+        with patch("browser_removal.cleanup", side_effect=[veto, veto, {"moved": moved, "errors": []}]) as cleanup:
+            reply = self.setup("uninstall", browser="chrome")
+        self.assertEqual((reply["status"], reply["moved"], reply["errors"]), ("uninstalled", moved, []))
+        self.assertEqual(cleanup.call_count, 3)
+        self.assertEqual(self.clock.now, 102)
+        self.assertIn("extension", reply["steps"])
+
+    def test_chrome_uninstall_veto_times_out(self):
+        errors = ["Chrome still records Agent Browser in a profile; check removal before cleanup"]
+        with patch("browser_removal.cleanup", return_value={"moved": [], "errors": errors}) as cleanup:
+            reply = self.setup("uninstall", browser="chrome")
+        self.assertEqual((reply["status"], reply["errors"], reply["next_action"]), ("uninstall_unconfirmed", errors, "check"))
+        self.assertIn("still lists", reply["message"])
+        self.assertEqual(self.clock.now, 120)
+        self.assertEqual(cleanup.call_count, 21)
+
+    def test_chrome_uninstall_does_not_retry_other_errors(self):
+        errors = ["Cannot create private Trash destination"]
+        with patch("browser_removal.cleanup", return_value={"moved": [], "errors": errors}) as cleanup:
+            reply = self.setup("uninstall", browser="chrome")
+        self.assertEqual((reply["status"], reply["errors"]), ("uninstall_attempted", errors))
+        self.assertEqual(self.clock.now, 100)
+        cleanup.assert_called_once_with("chrome")
 
     def test_safari_qualification_explicitly_approved_and_never_owns_the_fixture(self):
         candidate = self.setup("qualify_window", browser="safari", approved=True)

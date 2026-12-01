@@ -47,6 +47,7 @@ def profile_directory(value):
 class Setup:
     def __init__(self, service, clock=time.monotonic):
         self.service = service
+        self.clock = clock
         self.grants = Capabilities(clock, GRANT_SECONDS, 64)
         self.staged_update = None
 
@@ -97,9 +98,28 @@ class Setup:
         else:
             steps["extension"] = "safari_extension_is_removed_with_its_app"
             os.environ.setdefault("AGENT_BROWSER_SAFARI_TEAM_ID", "VJW97R9ZWQ")
-        cleaned = browser_removal.cleanup(browser)
-        return result("uninstall_attempted", browser,
-                      "Removal was dispatched. A disconnect alone is not proof of removal; run check to confirm.",
+        if browser == "chrome":
+            veto = "Chrome still records Agent Browser in a profile; check removal before cleanup"
+            deadline = self.clock() + 20
+            while True:
+                cleaned = browser_removal.cleanup(browser)
+                if cleaned["moved"] or cleaned["errors"] != [veto]:
+                    break
+                remaining = deadline - self.clock()
+                if remaining <= 0:
+                    return result("uninstall_unconfirmed", browser,
+                                  "Chrome still lists the extension in a profile; check removal before cleanup.",
+                                  steps=steps, moved=cleaned["moved"], errors=cleaned["errors"], next_action="check")
+                self.service.sleep(min(1, remaining))
+            status = "uninstalled" if not cleaned["errors"] else "uninstall_attempted"
+            message = ("Cleanup completed with no extension record found in checked Chrome profiles; verify removal in affected profiles."
+                       if status == "uninstalled" else
+                       "Removal was attempted, but cleanup did not fully complete; check removal before proceeding.")
+        else:
+            cleaned = browser_removal.cleanup(browser)
+            status = "uninstall_attempted"
+            message = "Removal was dispatched. A disconnect alone is not proof of removal; run check to confirm."
+        return result(status, browser, message,
                       steps=steps, moved=cleaned["moved"], errors=cleaned["errors"], next_action="check")
 
     def qualify_window(self, approved):
