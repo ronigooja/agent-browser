@@ -268,7 +268,7 @@ async function pinDocument({ref, expected_url}, expires, committedOnly = false) 
   const unavailable = {status: "read_unavailable", final_url: expected};
   if (!browser.scripting?.executeScript || !beforeNavigate?.addListener || !committed?.addListener || !removed?.addListener) return unavailable;
   const entry = refs.get(ref);
-  if (!entry) return changed(undefined, forgotten.get(ref) ?? "ref_unknown");
+  if (!entry) return changed(undefined, forgotten.get(ref) ?? (ref.startsWith(instance + ".") ? "ref_unknown" : "extension_reloaded"));
   const navigation = entry.navigation;
   const mismatch = boundary(await currentTab(entry), expected, committedOnly);
   if (mismatch) return mismatch;
@@ -1071,7 +1071,7 @@ async function poll(profile) {
   if (grant?.status === "wrong_profile") { configure(undefined); return; }
   if (!["empty", "claimed"].includes(grant?.status) || typeof grant.revision !== "string" || !uuid.test(grant.revision)) return;
   const revision = grant.revision.toLowerCase();
-  if (bindingRevision && bindingRevision !== revision) resetSelection();
+  if (bindingRevision && bindingRevision !== revision) resetSelection("binding_revision_changed");
   bindingRevision = revision;
   const claimedSelection = selectionEpoch;
   const request = grant?.request;
@@ -1111,7 +1111,12 @@ function schedule(delay = liveImage() ? imagePollInterval : interval) {
   }, delay);
 }
 
-function resetSelection() {
+function resetSelection(why = "selection_reset") {
+  // Every outstanding reference is dropped together; remember the fixed reason for the newest ones only.
+  for (const ref of refs.keys()) {
+    forgotten.set(ref, why);
+    if (forgotten.size > 64) forgotten.delete(forgotten.keys().next().value);
+  }
   selectionEpoch++; windowSnapshotEpoch++; readPinQualified = false; bufferedImage = undefined; qualificationArm = undefined; refs.clear(); tabs.clear(); windowRefs.clear();
 }
 
@@ -1119,7 +1124,7 @@ function configure(profile) {
   const selected = typeof profile === "string" && uuid.test(profile) ? profile.toLowerCase() : undefined;
   if (enabledProfile !== selected) {
     bindingRevision = undefined;
-    resetSelection();
+    resetSelection("profile_changed");
   }
   enabledProfile = selected;
   if (!enabledProfile && timer !== undefined) { clearTimeout(timer); timer = undefined; }

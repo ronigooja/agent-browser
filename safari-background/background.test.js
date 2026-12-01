@@ -979,6 +979,15 @@ test("a dropped tab reference reports why it was dropped, not a generic unknown"
   assert.equal(never.reason, "ref_unknown");
 });
 
+test("a reference from another extension instance reports a reload, a reset reports why", async () => {
+  const browser = await harness({windows: windowWithTab()});
+  const ref = (await browser.call("list", {})).tabs[0].ref;
+  const foreign = "11111111-1111-4111-8111-111111111111.22222222-2222-4222-8222-222222222222";
+  assert.equal((await browser.call("page", {ref: foreign, expected_url: url, kind: "info"})).reason, "extension_reloaded");
+  browser.changeProfile();
+  assert.equal((await browser.call("page", {ref, expected_url: url, kind: "info"})).reason, "profile_changed");
+});
+
 test("foreground open waits for a blank new tab to commit the exact address", async () => {
   const browser = await harness({windows: windowWithTab(), blankReads: 3});
   const result = await browser.call("front_open", {url: "https://example.org/"});
