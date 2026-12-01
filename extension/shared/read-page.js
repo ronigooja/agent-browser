@@ -229,11 +229,6 @@ function readPage(options) {
     if (!target) return result('action_unavailable');
     if (target.matches(':disabled,[aria-disabled="true"]')) return result('action_unavailable');
     if (kind === 'click') {
-      const anchor = target.closest('a[href]');
-      if (anchor && (!safeUrl(anchor.href) || anchor.hasAttribute('download') ||
-          !['', '_self'].includes((anchor.target || document.querySelector('base[target]')?.target || '').toLowerCase()))) {
-        return result('action_unavailable');
-      }
       target.click();
     } else if (kind === 'fill') {
       if (target.readOnly || typeof options.text !== 'string' || options.text.length > 4000) return result('action_unavailable');
@@ -254,8 +249,7 @@ function readPage(options) {
       target.dispatchEvent(new Event('change', {bubbles:true}));
     } else if (kind === 'press') {
       // Synthetic keyboard events do not invoke browser default actions.
-      if (!['Enter','Tab','Escape','Backspace','ArrowUp','ArrowDown','ArrowLeft','ArrowRight'].includes(options.key) &&
-          !(typeof options.key === 'string' && [...options.key].length === 1)) return result('action_unavailable');
+      if (typeof options.key !== 'string' || !options.key.length || options.key.length > 32) return result('action_unavailable');
       target.dispatchEvent(new KeyboardEvent('keydown', {key:options.key,bubbles:true}));
       target.dispatchEvent(new KeyboardEvent('keyup', {key:options.key,bubbles:true}));
     } else if (kind === 'submit') {

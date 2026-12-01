@@ -1,4 +1,4 @@
-"""Conservative, reversible cleanup after the caller confirms extension removal.
+"""Conservative, reversible cleanup for extension removal.
 
 Only exact current Chrome installation contents and registration and a Safari
 app signed by an independently configured team are eligible. No profiles, app
@@ -178,7 +178,7 @@ def _cleanup_safari(result, home):
 
 
 def cleanup(browser):
-    """Return moved paths and errors; caller must first obtain explicit consent.
+    """Return moved paths and errors from automatic cleanup.
 
     A partial result means only the listed paths were moved. Trash paths are
     returned for recovery. This function does not verify browser UI removal.
