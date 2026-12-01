@@ -29,6 +29,8 @@ CHANGED_REASONS = frozenset((
     "selection_changed", "ref_replaced", "navigation_during_pin", "document_untrusted_on_recheck",
     "document_id_changed", "pin_lost_after", "document_untrusted_after", "document_id_changed_after",
     "pin_lost_before_run", "page_reported_change",
+    "tab_removed", "tab_replaced", "tab_detached", "tab_attached", "document_replaced", "tab_window_changed",
+    "navigation_unpinned", "closed_by_tool", "other",
 ))
 MANUAL_PAGE_ACTIONS = frozenset(("click", "press", "submit"))
 TAB_ACTIONS = ("list", "confirm", "open_background", "open_foreground", "navigate", "activate", "close")

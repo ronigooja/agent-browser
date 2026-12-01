@@ -967,6 +967,18 @@ test("foreground open is explicit, unowned and never creates a window", async ()
   assert.equal(browser.counters().focuses, 1);
 });
 
+test("a dropped tab reference reports why it was dropped, not a generic unknown", async () => {
+  const browser = await harness({windows: windowWithTab()});
+  const ref = (await browser.call("list", {})).tabs[0].ref;
+  browser.replaceTab();
+  const result = await browser.call("page", {ref, expected_url: url, kind: "info"});
+  assert.equal(result.status, "target_changed");
+  assert.equal(result.reason, "tab_replaced");
+  const never = await browser.call("page", {ref: ref.replace(/.$/, ref.endsWith("0") ? "1" : "0"), expected_url: url, kind: "info"});
+  assert.equal(never.status, "target_changed");
+  assert.equal(never.reason, "ref_unknown");
+});
+
 test("foreground open waits for a blank new tab to commit the exact address", async () => {
   const browser = await harness({windows: windowWithTab(), blankReads: 3});
   const result = await browser.call("front_open", {url: "https://example.org/"});

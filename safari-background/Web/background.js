@@ -130,9 +130,15 @@ async function siteAccessStatus() {
   return "site_access_required";
 }
 
-function forget(id) {
+// Why a reference was dropped, by fixed code only, so a later "ref_unknown" can be explained. Bounded.
+const forgotten = new Map();
+function forget(id, why = "other") {
   const entry = tabs.get(id);
-  if (entry) refs.delete(entry.ref);
+  if (entry) {
+    refs.delete(entry.ref);
+    forgotten.set(entry.ref, why);
+    if (forgotten.size > 64) forgotten.delete(forgotten.keys().next().value);
+  }
   tabs.delete(id);
 }
 
@@ -149,7 +155,7 @@ removed?.addListener(id => {
   observePersonalTabLoss?.(id);
   const entry = tabs.get(id);
   if (entry) entry.removed = true;
-  forget(id);
+  forget(id, "tab_removed");
 });
 activated?.addListener(({tabId}) => {
   lastActivation++;
@@ -159,16 +165,16 @@ activated?.addListener(({tabId}) => {
 });
 windowFocusChanged?.addListener(id => { lastActivation++; if (id !== -1) positiveWindowFocusEpoch++; });
 windowCreated?.addListener(window => { windowCreationEpoch++; lastCreatedWindow = window?.id; });
-function tabIdentityChanged(id) { observePersonalTabLoss?.(id); forget(id); }
-browser.tabs?.onReplaced?.addListener((replacement, old) => { tabIdentityChanged(old); tabIdentityChanged(replacement); });
-browser.tabs?.onDetached?.addListener(tabIdentityChanged);
-browser.tabs?.onAttached?.addListener(tabIdentityChanged);
+function tabIdentityChanged(id, why) { observePersonalTabLoss?.(id); forget(id, why); }
+browser.tabs?.onReplaced?.addListener((replacement, old) => { tabIdentityChanged(old, "tab_replaced"); tabIdentityChanged(replacement, "tab_replaced"); });
+browser.tabs?.onDetached?.addListener(id => tabIdentityChanged(id, "tab_detached"));
+browser.tabs?.onAttached?.addListener(id => tabIdentityChanged(id, "tab_attached"));
 for (const name of ["onBeforeNavigate", "onCommitted", "onHistoryStateUpdated", "onReferenceFragmentUpdated"]) {
   browser.webNavigation?.[name]?.addListener(({tabId, frameId, documentId}) => {
     const entry = tabs.get(tabId);
     if (frameId === 0) {
       observePersonalNavigation?.(tabId);
-      if (name === "onCommitted" && entry?.personalReadDocument && documentId && documentId !== entry.personalReadDocument) forget(tabId);
+      if (name === "onCommitted" && entry?.personalReadDocument && documentId && documentId !== entry.personalReadDocument) forget(tabId, "document_replaced");
       else if (entry) entry.navigation++;
     }
   });
@@ -188,7 +194,7 @@ const windowTab = (tab, window) => tab?.incognito === window.incognito && isID(t
 
 function describe(tab, url) {
   let entry = tabs.get(tab.id);
-  if (entry && (entry.window !== tab.windowId || entry.incognito !== tab.incognito)) { forget(tab.id); entry = undefined; }
+  if (entry && (entry.window !== tab.windowId || entry.incognito !== tab.incognito)) { forget(tab.id, "tab_window_changed"); entry = undefined; }
   if (!entry) {
     if (tabs.size >= 256) return null;
     entry = {id: tab.id, window: tab.windowId, incognito: tab.incognito, ref: `${instance}.${crypto.randomUUID()}`, navigation: 0};
@@ -262,7 +268,7 @@ async function pinDocument({ref, expected_url}, expires, committedOnly = false) 
   const unavailable = {status: "read_unavailable", final_url: expected};
   if (!browser.scripting?.executeScript || !beforeNavigate?.addListener || !committed?.addListener || !removed?.addListener) return unavailable;
   const entry = refs.get(ref);
-  if (!entry) return changed(undefined, "ref_unknown");
+  if (!entry) return changed(undefined, forgotten.get(ref) ?? "ref_unknown");
   const navigation = entry.navigation;
   const mismatch = boundary(await currentTab(entry), expected, committedOnly);
   if (mismatch) return mismatch;
@@ -430,7 +436,7 @@ async function tabOperation(data, expires) {
         }
         return actionUnconfirmed;
       } finally {
-        if (personal && !entry.personalReadDocument && tabs.get(entry.id) === entry) forget(entry.id);
+        if (personal && !entry.personalReadDocument && tabs.get(entry.id) === entry) forget(entry.id, "navigation_unpinned");
       }
     }
     if (kind === "activate") {
@@ -662,7 +668,7 @@ async function closeOwned({ref, ownership}, expires) {
       refs.get(ref) !== entry || lastActivation !== activation || expired(expires)) return {status: "cleanup_unconfirmed"};
   try {
     await browser.tabs.remove(tab.id);
-    forget(tab.id);
+    forget(tab.id, "closed_by_tool");
     return {status: lastActivation === activation ? "closed" : "cleanup_unconfirmed"};
   } catch (_) { return {status: "cleanup_unconfirmed"}; }
 }
