@@ -19,7 +19,7 @@ BLOCKERS = {
     "extension_disconnected": "Check the extension in the intended browser/profile with setup_extension. Do not reinstall or fall back to a foreground open.",
     "extension_ambiguous": "More than one browser extension context is connected. Ask the user to identify the intended context; do not read or open a page.",
     "permission_required": "Ask the user to enable website access for all sites once in the browser's extension settings, then check the connection. Do not request a per-site grant.",
-    "no_regular_window": "No eligible regular window was available for a background tab. Open a regular window in the connected browser profile, then retry the original URL. No foreground fallback was attempted.",
+    "no_regular_window": "No eligible regular window was available in the connected browser profile. No foreground fallback was attempted.",
     "no_unique_focused_window": "The browser could not identify a unique regular window for a background tab. Focus the intended regular window and retry the original URL. No foreground fallback was attempted.",
     "window_snapshot_unavailable": "The browser could not verify the window and tab state needed for this request. Check the intended regular window and retry the original URL. No foreground fallback was attempted.",
     "window_not_ready": "The intended browser window was not ready for this background operation. Ask the user to click its yellow minimize button, then wait for them to say to continue. No foreground fallback was attempted.",

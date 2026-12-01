@@ -88,6 +88,30 @@ class BrowserOperationTest(unittest.TestCase):
         self.assertEqual(len(self.backend.calls), before + 1)
         self.assertEqual(self.backend.calls[-1][1]["elementRef"], "element")
 
+    def test_safari_foreground_open_with_no_window_opens_personal_then_activates_once(self):
+        opened = {"status": "ok", "created": True, "personal_verified": True, "focus": "restored",
+                  "tab": dict(TAB, ref="safari:1", url=URL, active=True)}
+        self.other.replies.update({"front_open": {"status": "no_regular_window"},
+                                   "window_snapshot": {"status": "ok", "windows": []},
+                                   "personal_open_target_restore": opened,
+                                   "tab": {"status": "ok", "tab": dict(opened["tab"])}})
+        output = self.ops.tabs(dict(browser="safari", action="open_foreground", url=URL, approved=True), self.scope)
+        self.assertEqual((output["status"], output["tab_disposition"]), ("ok", "created"))
+        self.assertNotIn("cleanup_token", output)
+        self.assertEqual([name for name, _ in self.other.calls if name in ("front_open", "tab", "personal_open_target_restore")],
+                         ["front_open", "personal_open_target_restore", "tab"])
+        self.assertEqual(self.other.calls[-1][1]["kind"], "activate")
+
+    def test_safari_foreground_open_with_no_window_stops_when_activation_unconfirmed(self):
+        opened = {"status": "ok", "created": True, "personal_verified": True, "focus": "restored",
+                  "tab": dict(TAB, ref="safari:1", url=URL, active=True)}
+        self.other.replies.update({"front_open": {"status": "no_regular_window"},
+                                   "personal_open_target_restore": opened,
+                                   "tab": {"status": "action_unconfirmed", "reason": "safari_not_frontmost"}})
+        output = self.ops.tabs(dict(browser="safari", action="open_foreground", url=URL, approved=True), self.scope)
+        self.assertEqual((output["status"], output["reason"]), ("action_unconfirmed", "safari_not_frontmost"))
+        self.assertEqual([name for name, _ in self.other.calls if name == "tab"], ["tab"])
+
     def test_unconfirmed_write_reports_only_allowlisted_reason(self):
         ref = self.target()
         for reason, expected in (("after_focus_window_not_focused", True), ("safari_not_frontmost", True),

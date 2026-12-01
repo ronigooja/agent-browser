@@ -208,6 +208,20 @@ class BrowserOperations:
                     return failure
             else:
                 reply = request(browser, "front_open", {"url": url})
+                if browser == "safari" and reply["status"] == "no_regular_window":
+                    # Never ask the user to open a window: reuse the verified Personal zero-window open, which
+                    # hands focus back, then make the one explicitly approved activation of that sole tab.
+                    reply, failure = self.service.restore_safari_personal(url)
+                    if failure:
+                        return failure
+                    try:
+                        opened = Tab.from_reply(reply.get("tab"))
+                    except ValueError:
+                        return self.fail(browser, "action_unconfirmed")
+                    activation = request(browser, "tab", {"ref": opened.ref, "expected_url": opened.url, "kind": "activate"})
+                    if activation["status"] != "ok":
+                        return self.failed_reply(browser, activation, write=True)
+                    reply = dict(reply, tab=activation.get("tab", reply.get("tab")))
             if reply["status"] == "tab_ambiguous":
                 return result("tab_ambiguous", browser, "List the tabs and ask which one is intended.")
             if reply["status"] != "ok":
