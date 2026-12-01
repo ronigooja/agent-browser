@@ -106,7 +106,15 @@ def read_mismatch(browser, page, reason, observed, expected):
             ("query", actual[4], wanted[4]), ("fragment", actual[5], wanted[5])) if left != right]
     except ValueError:
         pass
-    return mismatch(browser, reason, observed, **diagnostics)
+    output = mismatch(browser, reason, observed, **diagnostics)
+    if guard == "initial_navigation_unverified":
+        # The page changed its own address after loading. This tab's first navigation can no longer be
+        # verified, so retrying with another URL policy cannot succeed; do not suggest it.
+        output.pop("retry_url_policy", None)
+        output["message"] = ("The page changed its own address after loading, so the new tab's first navigation "
+                             "could not be verified. No page content was returned. Retrying with another URL policy "
+                             "will not help; report this to the user.")
+    return output
 
 
 def select_window(browser, snapshot):

@@ -247,6 +247,16 @@ class ServerTest(unittest.TestCase):
                 self.assertNotIn("yellow minimize button", output["message"])
                 self.assertEqual(self.chrome.calls[-1][0], "window_snapshot")
 
+    def test_chrome_unverified_first_navigation_never_suggests_a_retry_policy(self):
+        self.chrome.pages = [{"status": "target_changed", "final_url": ADDED, "read_guard": "initial_navigation_unverified"}]
+        output = self.read()
+        self.assertEqual(output["status"], "target_changed")
+        self.assertEqual(output["read_guard"], "initial_navigation_unverified")
+        self.assertNotIn("retry_url_policy", output)
+        self.assertIn("will not help", output["message"])
+        self.chrome.pages = [{"status": "target_changed", "final_url": ADDED, "read_guard": "frame_url_changed"}]
+        self.assertEqual(self.read().get("retry_url_policy"), "allow_added_query")
+
     def test_chrome_read_mismatch_diagnostics_do_not_expose_query_or_fragment(self):
         self.chrome.pages = [{"status": "target_changed", "final_url": "https://example.com/page?q=secret#private",
                               "read_guard": "frame_url_changed"}]
