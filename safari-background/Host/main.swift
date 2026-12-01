@@ -113,7 +113,18 @@ func run(_ request: [String: Any], id: String) throws -> [String: Any] {
         }
         if foregroundMutation && result["status"] as? String == "ok" &&
            workspace.frontmostApplication?.processIdentifier != safariPID {
-            return response(uncertain)
+            // The extension can only focus Safari's own window. Make one best-effort AppKit request for the
+            // already-running process, then require it to actually be frontmost; no launch, no retry.
+            if let browser, browser.processIdentifier == safariPID, !browser.isTerminated, browser.activate(options: []) {
+                let until = min(deadline, ProcessInfo.processInfo.systemUptime + 0.5)
+                while ProcessInfo.processInfo.systemUptime < until,
+                      workspace.frontmostApplication?.processIdentifier != safariPID {
+                    RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.02))
+                }
+            }
+            if workspace.frontmostApplication?.processIdentifier != safariPID {
+                return ["v": IPC.version, "id": id, "status": uncertain, "reason": "safari_not_frontmost"]
+            }
         }
         if backgroundMutation && (result["created"] as? Bool == true || result["status"] as? String == "closed" ||
             (operation == "tab" && result["status"] as? String == "ok")) {

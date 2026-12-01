@@ -21,7 +21,7 @@ UNCONFIRMED_REASONS = frozenset((
     "epoch_or_expired_before_focus", "created_tab_not_active_on_reread", "created_tab_url_differs",
     "epoch_or_expired_after_focus", "after_focus_tab_inactive", "after_focus_window_not_focused",
     "after_focus_url_differs", "exception", "activate_tab_not_active", "activate_window_not_focused",
-    "activate_after_focus_changed",
+    "activate_after_focus_changed", "safari_not_frontmost",
 ))
 MANUAL_PAGE_ACTIONS = frozenset(("click", "press", "submit"))
 TAB_ACTIONS = ("list", "confirm", "open_background", "open_foreground", "navigate", "activate", "close")
@@ -55,7 +55,11 @@ class BrowserOperations:
             status = "action_unconfirmed"
         if status in PAGE_ERRORS:
             extra = {"reason": reason} if status == "action_unconfirmed" and reason in UNCONFIRMED_REASONS else {}
-            return result(status, browser, PAGE_ERRORS[status], **extra)
+            message = PAGE_ERRORS[status]
+            if extra.get("reason") == "safari_not_frontmost":
+                message = ("The tab may have opened or become active, but Safari did not become the frontmost app, "
+                           "so it is not confirmed in the foreground. Do not retry; ask the user to bring Safari forward if needed.")
+            return result(status, browser, message, **extra)
         return blocker(browser, {"status": status})
 
     def failed_reply(self, browser, reply, *, write=False):

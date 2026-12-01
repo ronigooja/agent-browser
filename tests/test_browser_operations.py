@@ -90,7 +90,8 @@ class BrowserOperationTest(unittest.TestCase):
 
     def test_unconfirmed_write_reports_only_allowlisted_reason(self):
         ref = self.target()
-        for reason, expected in (("after_focus_window_not_focused", True), ("https://secret.example/", False), (7, False)):
+        for reason, expected in (("after_focus_window_not_focused", True), ("safari_not_frontmost", True),
+                                 ("https://secret.example/", False), (7, False)):
             with self.subTest(reason=reason):
                 self.other.replies["tab"] = {"status": "action_unconfirmed", "reason": reason}
                 candidate = self.ops.tabs(dict(browser="safari", action="list"), self.scope)["tabs"][0]["candidate_token"]
