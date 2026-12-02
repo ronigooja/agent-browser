@@ -682,7 +682,7 @@ async function closeOwned(state, { ref, ownership }, expires) {
     await chrome.tabs.remove(tab.id);
     if (!await removedTab(tab.id)) return { status: "cleanup_unconfirmed" };
     state.forget(tab.id);
-    return { status: "closed" };
+    return { status: entry.adoption === adoption ? "closed" : "cleanup_unconfirmed" };
   } catch (_) {
     return { status: "cleanup_unconfirmed" };
   }

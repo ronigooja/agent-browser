@@ -557,8 +557,8 @@ test("cleanup detects adoption and identity races during asynchronous checks", a
     ["getWindow", b => b.events.activate({ tabId: 42, windowId: 1 }), "cleanup_unconfirmed", []],
     ["getTab", b => b.events.detach(42, { oldWindowId: 1 }), "cleanup_unconfirmed", []],
     ["getTab", b => b.events.replace(42, 42), "cleanup_tab_not_found", []],
-    ["removeTab", b => b.events.activate({ tabId: 42, windowId: 1 }), "closed", [42]],
-    ["removeTab", b => b.events.replace(99, 42), "closed", [42]],
+    ["removeTab", b => b.events.activate({ tabId: 42, windowId: 1 }), "cleanup_unconfirmed", [42]],
+    ["removeTab", b => b.events.replace(99, 42), "cleanup_unconfirmed", [42]],
   ]) {
     const browser = production();
     const opened = await open(browser);
