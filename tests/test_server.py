@@ -12,7 +12,7 @@ from unittest.mock import patch
 
 from browser_backends import ChromeBackend, default_backends
 from browser_policy import sanitized_url, url_key, url_mismatch
-from browser_service import BrowserService
+from browser_service import BrowserService, Tab, CONTENT_TIMEOUT
 from server import MESSAGE_LIMIT, Server, serve
 
 
@@ -147,6 +147,63 @@ class ServerTest(unittest.TestCase):
 
     def setup(self, action, browser="chrome", owner="test-session", **args):
         return self.call("setup_extension", {"action": action, "browser": browser, **args}, owner)
+
+    def test_created_chrome_initial_navigation_retry(self):
+        changed = {"status": "target_changed", "read_guard": "tab_state_changed",
+                   "navigation_events": ["onBeforeNavigate", "onCommitted"]}
+        self.chrome.created()
+        self.chrome.opened["redirect_tracking"] = True
+        self.chrome.pages = [changed, {"status": "ok", "text": "Ready", "final_url": URL}]
+        answer = self.read(wait_for_selector="main")
+        self.assertEqual(answer["status"], "ok")
+        reads = [payload for op, payload, _ in self.chrome.calls if op == "read"]
+        self.assertEqual(len(reads), 2)
+        self.assertEqual(reads[0], reads[1])
+        self.assertTrue(reads[0]["follow_redirects"])
+        self.assertEqual(sum(op == "find" for op, _, _ in self.chrome.calls), 1)
+        self.assertEqual(self.clock.now, 100.25)
+
+    def test_initial_navigation_retry_is_narrow_and_one_shot(self):
+        changed = {"status": "target_changed", "read_guard": "tab_state_changed",
+                   "navigation_events": ["onBeforeNavigate", "onCommitted"]}
+        cases = [
+            ("second occurrence", "chrome", True, False, True, [changed, changed], 2),
+            ("guard", "chrome", True, False, True, [{**changed, "read_guard": "other"}], 1),
+            ("events", "chrome", True, False, True,
+             [{**changed, "navigation_events": ["onBeforeNavigate", "onCommitted", "onCompleted"]}], 1),
+            ("final URL", "chrome", True, False, True, [{**changed, "final_url": URL}], 1),
+            ("document URL", "chrome", True, False, True, [{**changed, "document_url": URL}], 1),
+            ("Safari", "safari", True, False, True, [changed], 1),
+            ("confirmed", "chrome", True, True, True, [changed], 1),
+            ("prior successful read", "chrome", True, False, True,
+             [{"status": "ok", "text": "Loading", "final_url": URL}, changed], 2),
+        ]
+        for name, browser, created, confirmed, tracking, pages, count in cases:
+            with self.subTest(name=name):
+                backend, clock = Fake(), Clock()
+                backend.pages = list(pages)
+                service = BrowserService({browser: backend}, clock, clock.sleep)
+                answer = service.read_tab({}, browser, URL, URL, "exact", Tab.from_reply(tab()),
+                                          created, confirmed, tracking)
+                self.assertEqual(answer["status"], "target_changed")
+                self.assertEqual([op for op, _, _ in backend.calls], ["read"] * count)
+
+    def test_initial_navigation_retry_skipped_after_deadline(self):
+        changed = {"status": "target_changed", "read_guard": "tab_state_changed",
+                   "navigation_events": ["onBeforeNavigate", "onCommitted"]}
+        backend, clock = Fake(), Clock()
+        backend.pages = [changed]
+        request = backend.request
+
+        def delayed_request(operation, payload, timeout):
+            clock.now += CONTENT_TIMEOUT
+            return request(operation, payload, timeout)
+
+        backend.request = delayed_request
+        service = BrowserService({"chrome": backend}, clock, clock.sleep)
+        answer = service.read_tab({}, "chrome", URL, URL, "exact", Tab.from_reply(tab()), True, False, True)
+        self.assertEqual(answer["status"], "target_changed")
+        self.assertEqual([op for op, _, _ in backend.calls], ["read"])
 
     def test_public_reuse_and_browser_required(self):
         self.assertEqual(self.read(browser=None)["status"], "browser_required")

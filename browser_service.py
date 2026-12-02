@@ -476,6 +476,8 @@ class BrowserService:
         content_deadline = self.clock() + CONTENT_TIMEOUT
         passive_deadline = None
         settled = latest = None
+        initial_nav_retry = True
+        successful_read = False
         deadline = content_deadline
         safari_created = browser == "safari" and created
         while True:
@@ -492,6 +494,15 @@ class BrowserService:
                 if status != "target_changed":
                     return read_mismatch(browser, page, "document_url_changed", observed, payload["expected_url"])
             if status == "target_changed":
+                if (browser == "chrome" and created and redirect_tracking and not confirmed
+                        and initial_nav_retry and not successful_read
+                        and page.get("read_guard") == "tab_state_changed"
+                        and page.get("navigation_events") == ["onBeforeNavigate", "onCommitted"]
+                        and page.get("final_url") is None and page.get("document_url") is None
+                        and self.clock() < content_deadline):
+                    initial_nav_retry = False
+                    self.sleep(min(0.25, max(0, content_deadline - self.clock())))
+                    continue
                 if safari_created or redirect_tracking or confirmed or self.clock() >= content_deadline:
                     return read_mismatch(browser, page, "document_url_changed", observed, payload["expected_url"])
                 # Renew the exact document guard only on the same transport ref. A newly
@@ -509,6 +520,7 @@ class BrowserService:
                 payload["expected_url"] = current.url
                 deadline, interval = content_deadline, 0.25
             elif status == "ok":
+                successful_read = True
                 if not verified_redirect and url_mismatch(page.get("final_url"), url_key(payload["expected_url"]), "exact"):
                     return read_mismatch(browser, page, "document_url_changed", observed, payload["expected_url"])
                 fields = page_output(page, args.get("include_links", False))
