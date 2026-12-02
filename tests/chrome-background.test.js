@@ -65,7 +65,8 @@ function production(initialTabs = [{ id: 1, url: "https://other.test/" }]) {
     tabs: {
       query: async options => { assert.equal(options.windowType, "normal"); return [...tabs.values()].map(tab => ({ ...tab })); },
       get: async id => {
-        if (!tabs.has(id)) throw Error("gone");
+        hooks.beforeGetTab?.(id);
+        if (!tabs.has(id)) throw Error(`No tab with id: ${id}.`);
         const tab = { ...tabs.get(id) };
         hooks.getTab?.();
         return tab;
@@ -93,8 +94,10 @@ function production(initialTabs = [{ id: 1, url: "https://other.test/" }]) {
         calls.remove.push(id);
         if (failClose) throw Error("uncertain");
         hooks.removeTab?.();
-        tabs.delete(id);
-        events.remove(id);
+        if (!hooks.keepTab) {
+          tabs.delete(id);
+          events.remove(id);
+        }
       },
       captureVisibleTab: async (windowId, options) => {
         calls.capture.push({ windowId, ...options });
@@ -165,7 +168,9 @@ function production(initialTabs = [{ id: 1, url: "https://other.test/" }]) {
   } });
   vm.runInContext(script, context);
   return {
-    url, tabs, calls, events, hooks,
+    url, tabs, calls, events, hooks, context,
+    state() { return vm.runInContext("stateFor(port)", context); },
+    disconnect() { disconnect(); },
     frame(next) { frame = { ...frame, ...next }; },
     probe(next) { probe = { ...probe, ...next }; },
     duringInjection(fn) { duringInjection = fn; },
@@ -552,14 +557,44 @@ test("cleanup detects adoption and identity races during asynchronous checks", a
     ["getWindow", b => b.events.activate({ tabId: 42, windowId: 1 }), "cleanup_unconfirmed", []],
     ["getTab", b => b.events.detach(42, { oldWindowId: 1 }), "cleanup_unconfirmed", []],
     ["getTab", b => b.events.replace(42, 42), "cleanup_tab_not_found", []],
-    ["removeTab", b => b.events.activate({ tabId: 42, windowId: 1 }), "cleanup_unconfirmed", [42]],
-    ["removeTab", b => b.events.replace(99, 42), "cleanup_unconfirmed", [42]],
+    ["removeTab", b => b.events.activate({ tabId: 42, windowId: 1 }), "closed", [42]],
+    ["removeTab", b => b.events.replace(99, 42), "closed", [42]],
   ]) {
     const browser = production();
     const opened = await open(browser);
     browser.hooks[hook] = () => change(browser);
     assert.equal((await browser.request("close", { ref: opened.tab.ref, ownership: opened.ownership })).status, status);
     assert.deepEqual(browser.calls.remove, removals);
+  }
+});
+
+test("tab close and owned cleanup verify removal after dispatch", async () => {
+  for (const kind of ["tab", "owned"]) {
+    for (const scenario of ["last-disconnected", "last-expired", "non-last", "still-present", "get-error", "remove-error"]) {
+      const browser = production([{ id: 1, active: false, highlighted: false }]);
+      const state = browser.state();
+      const ref = state.describe(browser.tabs.get(1), new URL(browser.url)).ref;
+      const entry = state.tab(ref);
+      entry.ownership = { token: "owner", windowId: 1 };
+      if (scenario === "non-last") browser.tabs.set(2, { id: 2, windowId: 1, incognito: false });
+      if (scenario === "still-present") browser.hooks.keepTab = true;
+      if (scenario === "remove-error") browser.failClose();
+      browser.hooks.removeTab = () => {
+        if (scenario.startsWith("last-")) browser.events.windowRemoved(1);
+        if (scenario === "last-disconnected") browser.disconnect();
+        if (scenario === "last-expired") browser.advance(2000);
+        if (scenario === "get-error") browser.hooks.beforeGetTab = () => { throw Error("unexpected failure"); };
+      };
+      const expires = Date.now() + 1000;
+      const result = kind === "tab"
+        ? await browser.context.tabOperation(state, { ref, expected_url: browser.url, kind: "close" }, expires)
+        : await browser.context.closeOwned(state, { ref, ownership: "owner" }, expires);
+      const verified = ["last-disconnected", "last-expired", "non-last"].includes(scenario);
+      assert.equal(result.status, verified ? (kind === "tab" ? "ok" : "closed") :
+        (kind === "tab" ? "action_unconfirmed" : "cleanup_unconfirmed"), `${kind}: ${scenario}`);
+      if (verified) assert.equal(state.tab(ref), undefined, `${kind}: ${scenario} forgets the entry`);
+      assert.deepEqual(browser.calls.remove, [1], `${kind}: ${scenario} dispatches once`);
+    }
   }
 });
 
