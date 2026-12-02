@@ -135,7 +135,7 @@ function production(initialTabs = [{ id: 1, url: "https://other.test/" }]) {
         events.activate({ tabId: 43, windowId: window.id });
         events.highlight({ tabIds: [43], windowId: window.id });
         const created = populate(window);
-        hooks.createWindow?.(window);
+        hooks.createWindow?.(window, created);
         return created;
       },
       onFocusChanged: listener("focus"), onRemoved: listener("windowRemoved"),
@@ -431,6 +431,38 @@ test("explicit foreground open creates an active tab without cleanup ownership",
   assert.equal(result.ownership, undefined);
   assert.equal(browser.calls.create[0].active, true);
   assert.equal((await browser.request("front_open", {url: browser.url, extra: true})).status, "invalid_request");
+});
+
+test("foreground open creates a focused normal window when none exist", async () => {
+  const browser = production([]);
+  browser.windows([]);
+  const result = await browser.request("front_open", {url: browser.url});
+  assert.equal(result.status, "ok");
+  assert.equal(result.created, true);
+  assert.equal(result.tab.url, browser.url);
+  assert.deepEqual(browser.calls.create[0], {url: browser.url, type: "normal", incognito: false, focused: true});
+});
+
+test("foreground window creation rejects unconfirmed results", async () => {
+  for (const change of [
+    (browser, window, created) => { created.focused = false; },
+    (browser, window, created) => { created.tabs[0].url = "https://elsewhere.test/"; },
+    (browser, window, created) => { created.tabs.push({...created.tabs[0], id: 44}); },
+    (browser, window) => { window.focused = false; },
+    (browser) => { browser.tabs.get(43).url = "https://elsewhere.test/"; },
+  ]) {
+    const browser = production([]);
+    browser.windows([]);
+    browser.hooks.createWindow = (window, created) => change(browser, window, created);
+    assert.equal((await browser.request("front_open", {url: browser.url})).status, "open_unconfirmed");
+  }
+});
+
+test("foreground open does not create a window when only a non-normal window exists", async () => {
+  const browser = production([]);
+  browser.windows([{id: 1, type: "popup", incognito: false, focused: true}]);
+  assert.equal((await browser.request("front_open", {url: browser.url})).status, "window_snapshot_unavailable");
+  assert.equal(browser.calls.create.length, 0);
 });
 
 test("foreground open never confirms a redirected or uncertain created tab", async () => {

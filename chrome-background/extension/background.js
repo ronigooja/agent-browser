@@ -497,7 +497,7 @@ async function frontOpen(state, data, expires) {
   const last = eligible.length > 1 ? await chrome.windows.getLastFocused({ windowTypes: ["normal"] }).catch(() => null) : null;
   const window = eligible.find(item => item.id === focused) ?? eligible.find(item => item.id === last?.id) ??
     (eligible.length === 1 ? eligible[0] : null);
-  if (!window || !windowSelection(window) || focused === undefined) return { status: "window_snapshot_unavailable" };
+  if ((windows.length !== 0 && (!window || !windowSelection(window))) || focused === undefined) return { status: "window_snapshot_unavailable" };
   if (!state.active()) return { status: "disconnected" };
   if (Date.now() >= expires) return { status: "timeout" };
   let dispatched = false;
@@ -505,15 +505,25 @@ async function frontOpen(state, data, expires) {
   const stop = state.observe((...event) => { if (events.length < 32) events.push(event); });
   try {
     dispatched = true;
-    const tab = await chrome.tabs.create({ windowId: window.id, url: target.href, active: true });
-    if (!regular(tab) || tab.windowId !== window.id || tab.active !== true || state.knows(tab.id) ||
-        window.tabs.some(item => item.id === tab.id) || observedURL(tab)?.href !== target.href) return { status: "open_unconfirmed" };
-    await chrome.windows.update(window.id, { focused: true });
+    let tab, windowId;
+    if (window) {
+      windowId = window.id;
+      tab = await chrome.tabs.create({ windowId, url: target.href, active: true });
+    } else {
+      const created = await chrome.windows.create({ url: target.href, type: "normal", incognito: false, focused: true });
+      if (!normalWindow(created) || created.focused !== true || created.tabs?.length !== 1) return { status: "open_unconfirmed" };
+      windowId = created.id;
+      tab = created.tabs[0];
+    }
+    if (!regular(tab) || tab.windowId !== windowId || tab.active !== true || state.knows(tab.id) ||
+        window?.tabs.some(item => item.id === tab.id) || observedURL(tab)?.href !== target.href) return { status: "open_unconfirmed" };
+    if (window) await chrome.windows.update(windowId, { focused: true });
     const current = await chrome.tabs.get(tab.id).catch(() => null);
-    const actualWindow = await chrome.windows.get(window.id).catch(() => null);
+    const actualWindow = await chrome.windows.get(windowId, window ? undefined : { populate: true }).catch(() => null);
     if (!state.active() || Date.now() >= expires || !regular(current) || current.id !== tab.id ||
-        current.windowId !== window.id || current.active !== true || observedURL(current)?.href !== target.href ||
-        !normalWindow(actualWindow) || actualWindow.id !== window.id || actualWindow.focused !== true ||
+        current.windowId !== windowId || current.active !== true || observedURL(current)?.href !== target.href ||
+        !normalWindow(actualWindow) || actualWindow.id !== windowId || actualWindow.focused !== true ||
+        (!window && (actualWindow.tabs?.length !== 1 || actualWindow.tabs[0].id !== tab.id)) ||
         events.length === 32 || events.some(([kind, , id]) => kind === "identity" && id === tab.id)) return { status: "open_unconfirmed" };
     return { status: "ok", tab: state.describe(current, target), created: true };
   } catch (_) { return { status: dispatched ? "open_unconfirmed" : "window_snapshot_unavailable" }; }

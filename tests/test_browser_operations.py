@@ -85,6 +85,12 @@ class BrowserOperationTest(unittest.TestCase):
         self.assertEqual(len(self.backend.calls), before + 1)
         self.assertEqual(self.backend.calls[-1][1]["elementRef"], "element")
 
+    def test_chrome_foreground_open_allows_wake(self):
+        self.backend.replies["front_open"] = {"status": "ok", "tab": TAB, "created": True}
+        with patch.object(self.service, "background_status", wraps=self.service.background_status) as status:
+            self.assertEqual(self.tabs("open_foreground", url=URL)["status"], "ok")
+        status.assert_called_once_with("chrome", allow_wake=True)
+
     def test_safari_foreground_open_with_no_window_opens_personal_then_activates_once(self):
         opened = {"status": "ok", "created": True, "personal_verified": True, "focus": "restored",
                   "tab": dict(TAB, ref="safari:1", url=URL, active=True)}

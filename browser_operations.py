@@ -194,7 +194,7 @@ class BrowserOperations:
             return result("ok", browser, tabs=fields, truncated=reply.get("truncated") is True)
         if action in ("open_background", "open_foreground"):
             url = args["url"]
-            state = self.service.background_status(browser, allow_wake=action == "open_background")
+            state = self.service.background_status(browser, allow_wake=True)
             if state["status"] != "ok":
                 return blocker(browser, state)
             if action == "open_background":
