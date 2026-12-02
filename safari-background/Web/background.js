@@ -13,7 +13,7 @@ const qualificationLifetime = 120000;
 const imageLimit = 12 * 1024 * 1024;
 const imageChunkSize = 48000;
 const imageLifetime = 60000;
-const imagePollInterval = 50;
+const fastPollInterval = 50;
 const pngPrefix = "data:image/png;base64,";
 const refPlaceholder = "0".repeat(73);
 const pageFields = new Map([
@@ -27,6 +27,7 @@ const pageWrites = new Set(["click", "scroll", "fill", "select", "press", "submi
 const refs = new Map(), tabs = new Map();
 const interval = 1000;
 const busyPollDelay = 35;
+const warmPollWindow = 2000;
 const resultRetryDelay = 8;
 const resultRetries = 3;
 let enabledProfile;
@@ -35,6 +36,7 @@ let bindingRevision;
 let observeFocusPageLoad;
 let timer;
 let polling = false;
+let lastClaimAt;
 let selectionEpoch = 0;
 let lastActivation = 0;
 let tabActivationEpoch = 0;
@@ -1112,6 +1114,7 @@ async function poll(profile) {
       (!exact(grant, ["status", "revision", "profile", "instance", "request"]) || request.id.length !== 32 ||
        !(exact(request, ["v", "id", "operation", "payload", "expires"]) ||
          (request.trace_front_window === true && exact(request, ["v", "id", "operation", "payload", "expires", "trace_front_window"]))))) return;
+  lastClaimAt = performance.now();
   let result;
   try { result = await execute(request, typeof grant.arm === "string" ? grant.arm.toLowerCase() : undefined,
     () => routed(profile, "check_front_window", {selectedProfile: profile, id: request.id}),
@@ -1125,7 +1128,8 @@ async function poll(profile) {
     answer: bound({v: version, id: request.id, ...result}, request.operation)}, request.expires);
 }
 
-function schedule(delay = liveImage() ? imagePollInterval : interval) {
+function schedule(delay = liveImage() || (lastClaimAt !== undefined && performance.now() - lastClaimAt < warmPollWindow) ?
+  fastPollInterval : interval) {
   if (!enabledProfile || polling || timer !== undefined) return;
   timer = setTimeout(async () => {
     timer = undefined;
@@ -1138,6 +1142,7 @@ function schedule(delay = liveImage() ? imagePollInterval : interval) {
 }
 
 function resetSelection(why = "selection_reset") {
+  lastClaimAt = undefined;
   // Every outstanding reference is dropped together; remember the fixed reason for the newest ones only.
   for (const ref of refs.keys()) {
     forgotten.set(ref, why);

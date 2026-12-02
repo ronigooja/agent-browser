@@ -1261,6 +1261,64 @@ test("a busy result is not retried at or after the granted lease expiry", async 
   }
 });
 
+async function pollHarness() {
+  let reply, claims = 0, revision = binding;
+  const browser = await harness({nativeMessage: message => {
+    if (message.phase === "result") return {status: "accepted"};
+    if (message.phase === "selection_connect") return {status: "connecting"};
+    if (message.phase === "pull") {
+      const grant = reply ?? {status: "empty", revision};
+      reply = undefined;
+      return grant;
+    }
+  }});
+  return {browser, claim() {
+    reply = {status: "claimed", revision, profile: browser.profile, instance: browser.instance,
+      request: {v: 5, id: (++claims).toString(16).padStart(32, "0"), operation: "find",
+        payload: {url}, expires: browser.now() + 5000}};
+  }, rebind() { revision = randomUUID(); }};
+}
+
+test("polling is idle until a claim, stays warm for two seconds and refreshes on each claim", async () => {
+  const {browser, claim} = await pollHarness();
+  await browser.runTick();
+  assert.deepEqual(browser.pendingTicks(), [1000]);
+
+  claim();
+  await browser.runTick();
+  assert.deepEqual(browser.pendingTicks(), [50]);
+  browser.advance(1850);
+  await browser.runTick(); // 1900 ms since the first claim.
+  assert.deepEqual(browser.pendingTicks(), [50]);
+  claim();
+  await browser.runTick(); // The second claim lands 1950 ms after the first.
+  assert.deepEqual(browser.pendingTicks(), [50]);
+  await browser.runTick(); // The first claim's window would have ended now.
+  assert.deepEqual(browser.pendingTicks(), [50]);
+  browser.advance(1850);
+  await browser.runTick(); // 1950 ms since the second claim.
+  assert.deepEqual(browser.pendingTicks(), [50]);
+  await browser.runTick(); // Exactly 2000 ms since the second claim.
+  assert.deepEqual(browser.pendingTicks(), [1000]);
+});
+
+test("disabling polling or changing the profile or binding resets the warm window", async () => {
+  for (const change of ["disable", "profile", "binding"]) {
+    const {browser, claim, rebind} = await pollHarness();
+    claim();
+    await browser.runTick();
+    assert.deepEqual(browser.pendingTicks(), [50], change);
+    if (change === "disable") {
+      assert.equal((await browser.disable()).status, "disabled");
+      assert.deepEqual(browser.pendingTicks(), []);
+      assert.equal((await browser.popup("enable")).status, "connecting");
+    } else if (change === "profile") browser.changeProfile();
+    else rebind();
+    await browser.runTick();
+    assert.deepEqual(browser.pendingTicks(), [1000], change);
+  }
+});
+
 test("pull busy schedules one short follow-up tick without overlapping claims", async () => {
   let release, entered, pulls = 0, results = 0;
   const pendingReply = new Promise(resolve => { release = resolve; });
@@ -1269,6 +1327,8 @@ test("pull busy schedules one short follow-up tick without overlapping claims", 
     if (message.phase === "result") { results++; return {status: "accepted"}; }
     if (message.phase !== "pull") return undefined;
     if (++pulls === 1) { entered(); return pendingReply; }
+    if (pulls === 3) return {status: "busy"};
+    if (pulls > 3) return {status: "empty", revision: binding};
     return {status: "claimed", profile: browser.profile, instance: browser.instance,
       request: {v: 5, id: "b".repeat(32), operation: "front_open", payload: {url: "https://example.org/"},
         expires: browser.now() + 5000}};
@@ -1288,7 +1348,12 @@ test("pull busy schedules one short follow-up tick without overlapping claims", 
   assert.equal(pulls, 2);
   assert.equal(results, 1);
   assert.equal(browser.counters().creates, 1);
-  assert.deepEqual(browser.pendingTicks(), [1000]);
+  assert.deepEqual(browser.pendingTicks(), [50]);
+  await browser.runTick();
+  assert.deepEqual(browser.pendingTicks(), [35]);
+  await browser.runTick();
+  assert.deepEqual(browser.pendingTicks(), [50]);
+  assert.equal(results, 1);
 });
 
 test("disable during the initial permission check prevents dispatch", async () => {
