@@ -26,6 +26,9 @@ const pageFields = new Map([
 const pageWrites = new Set(["click", "scroll", "fill", "select", "press", "submit"]);
 const refs = new Map(), tabs = new Map();
 const interval = 1000;
+const busyPollDelay = 35;
+const resultRetryDelay = 8;
+const resultRetries = 3;
 let enabledProfile;
 let defaultCapability;
 let bindingRevision;
@@ -1059,6 +1062,26 @@ function bound(answer, operation) {
     uncertainStatus(operation) : "response_too_large"};
 }
 
+async function commitResult(profile, payload, expires) {
+  const selection = selectionEpoch, capability = defaultCapability;
+  for (let attempt = 0; ; attempt++) {
+    let acknowledgment;
+    try { acknowledgment = await routed(profile, "result", payload); }
+    catch (_) { /* A transport failure is not proof that nothing committed. */ }
+    if (acknowledgment?.status === "accepted") return;
+    if (acknowledgment?.status !== "busy") {
+      console.warn("result_not_accepted");
+      return;
+    }
+    // A native busy reply means the lock was not acquired and nothing committed.
+    // The granted request expiry is also the native lease expiry, including for special leases.
+    if (attempt === resultRetries || !Number.isSafeInteger(expires) || expired(expires - resultRetryDelay)) break;
+    await new Promise(resolve => setTimeout(resolve, resultRetryDelay));
+    if (expired(expires) || selection !== selectionEpoch || capability !== defaultCapability) break;
+  }
+  console.warn("result_busy_exhausted");
+}
+
 async function poll(profile) {
   const selection = selectionEpoch;
   const setupReady = await siteAccessStatus() === "ok";
@@ -1069,6 +1092,7 @@ async function poll(profile) {
   if (profile !== enabledProfile || selection !== selectionEpoch) return;
   const grant = await routed(profile, "pull", {selectedProfile: profile, frontWindow: 4, setupReady});
   if (selection !== selectionEpoch) return;
+  if (grant?.status === "busy") return busyPollDelay;
   if (grant?.status === "wrong_profile") { configure(undefined); return; }
   if (!["empty", "claimed"].includes(grant?.status) || typeof grant.revision !== "string" || !uuid.test(grant.revision)) return;
   const revision = grant.revision.toLowerCase();
@@ -1097,8 +1121,8 @@ async function poll(profile) {
     result = {status: uncertainStatus(request.operation, request.payload) ?? "disconnected"};
     if (frontWindowOperations.has(request.operation) && request.trace_front_window === true) result.trace_stage = "selection_changed";
   }
-  await routed(profile, "result", {selectedProfile: profile, id: request.id,
-    answer: bound({v: version, id: request.id, ...result}, request.operation)});
+  await commitResult(profile, {selectedProfile: profile, id: request.id,
+    answer: bound({v: version, id: request.id, ...result}, request.operation)}, request.expires);
 }
 
 function schedule(delay = liveImage() ? imagePollInterval : interval) {
@@ -1107,8 +1131,9 @@ function schedule(delay = liveImage() ? imagePollInterval : interval) {
     timer = undefined;
     if (!enabledProfile) return;
     polling = true;
-    try { await poll(enabledProfile); } catch (_) { /* A later tick never replays a claim. */ }
-    finally { polling = false; schedule(); }
+    let nextDelay;
+    try { nextDelay = await poll(enabledProfile); } catch (_) { /* A later tick never replays a claim. */ }
+    finally { polling = false; schedule(nextDelay); }
   }, delay);
 }
 

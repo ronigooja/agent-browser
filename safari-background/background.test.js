@@ -17,7 +17,7 @@ const viewportCrop = {x: 0, y: 0, width: 800, height: 600, viewport_width: 800, 
 async function harness({windows = [], grant = true, privateAccess = false, ignoreDocumentTarget = false,
   getAll, nativeMessage, checkPrivate, pageResult, captureImage, operationChangedDocument = false,
   captureEvent, redirect, createdRedirect, qualificationEvent, qualificationThrows = false, checkGrant, focusPageSignal = "valid", initiallySelected = true,
-  personal = false, delayedWindowCreated = false, refuseFocus = false, blankReads = 0, committedAddress} = {}) {
+  personal = false, delayedWindowCreated = false, refuseFocus = false, blankReads = 0, committedAddress, resultTimerLag = 0} = {}) {
   let reads = 0, blankTarget;
   // Safari reports a blank address for a new tab until its navigation commits.
   const blanking = rows => !blankTarget ? rows : rows.map(row => ({...row, tabs: row.tabs.map(tab => tab.id !== blankTarget.id ? tab :
@@ -152,13 +152,17 @@ async function harness({windows = [], grant = true, privateAccess = false, ignor
       return [{documentId: currentFrame, frameId: 0, result}];
     }},
   };
-  const delays = [];
+  const delays = [], warnings = [], timers = new Map();
+  let timerID = 0;
   const context = vm.createContext({browser, crypto: {randomUUID}, URL, Date: {now: () => now}, performance: {now: () => now},
+    console: {warn: (...args) => warnings.push(args)},
     setTimeout(callback, delay) {
       delays.push(delay);
-      if ([40, 100, 150].includes(delay)) { now += delay; Promise.resolve().then(callback); }
-      return 1;
-    }, clearTimeout() {}});
+      const id = ++timerID;
+      if ([8, 40, 100, 150].includes(delay)) { now += delay + (delay === 8 ? resultTimerLag : 0); Promise.resolve().then(callback); }
+      else timers.set(id, {callback, delay});
+      return id;
+    }, clearTimeout(id) { timers.delete(id); }});
   vm.runInContext(readFileSync(join(__dirname, "../extension/shared/read-page.js"), "utf8"), context);
   vm.runInContext('if (typeof agentBrowserPageOperation !== "function") { globalThis.agentBrowserPageOperation = function agentBrowserPageOperation() {}; }', context);
   vm.runInContext(readFileSync(join(__dirname, "Web/background.js"), "utf8"), context);
@@ -180,9 +184,18 @@ async function harness({windows = [], grant = true, privateAccess = false, ignor
     poll: () => vm.runInContext("poll(enabledProfile)", context),
     closeWindows: () => { windows = []; },
     fireFocus: id => onFocusChanged.fire(id),
-    bound: (result, operation) => vm.runInContext("bound", context)({v: 5, id: "a".repeat(32), ...result}, operation),
-    nextPollDelay: () => { vm.runInContext("timer = undefined; schedule()", context); return delays.at(-1); },
-    advance: ms => { now += ms; },
+     bound: (result, operation) => vm.runInContext("bound", context)({v: 5, id: "a".repeat(32), ...result}, operation),
+     nextPollDelay: () => { vm.runInContext("timer = undefined; schedule()", context); return delays.at(-1); },
+     runTick: () => {
+       const id = vm.runInContext("timer", context);
+       const {callback, delay} = timers.get(id);
+       timers.delete(id);
+       now += delay;
+       return callback();
+     },
+     schedule: () => vm.runInContext("schedule(0)", context), pendingTicks: () => [...timers.values()].map(({delay}) => delay),
+     delays, warnings, now: () => now,
+     advance: ms => { now += ms; },
     changeProfile: () => vm.runInContext("configure(crypto.randomUUID())", context),
     disable: () => vm.runInContext('setup("disable")', context),
     popup: (command, sender = {id: browser.runtime.id, url: browser.runtime.getURL("setup.html")}) =>
@@ -1179,6 +1192,103 @@ test("disable during a claimed operation suppresses the result data", async () =
   assert.equal(result.answer.status, "disconnected");
   assert.equal(result.answer.tabs, undefined);
   assert.equal(browser.counters().creates, 0);
+});
+
+async function resultHarness(acknowledge, {lifetime = 5000, resultTimerLag} = {}) {
+  const attempts = [], delivered = [];
+  const browser = await harness({windows: windowWithTab(), resultTimerLag, nativeMessage: async message => {
+    if (message.phase === "pull") return {status: "claimed", profile: browser.profile, instance: browser.instance,
+      request: {v: 5, id: "b".repeat(32), operation: "front_open", payload: {url: "https://example.org/"},
+        expires: browser.now() + lifetime}};
+    if (message.phase === "result") {
+      attempts.push(JSON.stringify(message));
+      const reply = acknowledge(attempts.length);
+      if (reply?.status === "accepted") delivered.push(message.answer);
+      return reply;
+    }
+  }});
+  return {browser, attempts, delivered};
+}
+
+test("a busy result commit resends the identical computed payload without replaying the browser operation", async () => {
+  const {browser, attempts, delivered} = await resultHarness(attempt => ({status: attempt === 1 ? "busy" : "accepted"}));
+  await browser.poll();
+  assert.equal(browser.counters().creates, 1);
+  assert.equal(attempts.length, 2);
+  assert.equal(attempts[0], attempts[1]);
+  assert.equal(delivered.length, 1);
+  assert.equal(delivered[0].status, "ok");
+  assert.equal(delivered[0].created, true);
+  assert.deepEqual(browser.delays, [0, 8]);
+  assert.deepEqual(browser.warnings, []);
+});
+
+test("four busy result acknowledgments exhaust retries and record only a fixed diagnostic", async () => {
+  const {browser, attempts, delivered} = await resultHarness(() => ({status: "busy"}));
+  await browser.poll();
+  assert.equal(browser.counters().creates, 1);
+  assert.equal(attempts.length, 4);
+  assert.equal(new Set(attempts).size, 1);
+  assert.deepEqual(delivered, []);
+  assert.deepEqual(browser.delays, [0, 8, 8, 8]);
+  assert.deepEqual(browser.warnings, [["result_busy_exhausted"]]);
+});
+
+test("a non-busy rejection, missing acknowledgment or transport failure is never retried", async () => {
+  for (const reply of [{status: "result_rejected"}, undefined, new Error("transport failed")]) {
+    const {browser, attempts} = await resultHarness(() => {
+      if (reply instanceof Error) throw reply;
+      return reply;
+    });
+    await browser.poll();
+    assert.equal(attempts.length, 1);
+    assert.deepEqual(browser.delays, [0]);
+    assert.deepEqual(browser.warnings, [["result_not_accepted"]]);
+  }
+});
+
+test("a busy result is not retried at or after the granted lease expiry", async () => {
+  for (const {lifetime, resultTimerLag, delays} of [
+    {lifetime: 8, resultTimerLag: 0, delays: [0]},
+    {lifetime: 10, resultTimerLag: 2, delays: [0, 8]},
+    {lifetime: 10, resultTimerLag: 3, delays: [0, 8]},
+  ]) {
+    const {browser, attempts} = await resultHarness(() => ({status: "busy"}), {lifetime, resultTimerLag});
+    await browser.poll();
+    assert.equal(attempts.length, 1);
+    assert.deepEqual(browser.delays, delays);
+    assert.deepEqual(browser.warnings, [["result_busy_exhausted"]]);
+  }
+});
+
+test("pull busy schedules one short follow-up tick without overlapping claims", async () => {
+  let release, entered, pulls = 0, results = 0;
+  const pendingReply = new Promise(resolve => { release = resolve; });
+  const started = new Promise(resolve => { entered = resolve; });
+  const browser = await harness({windows: windowWithTab(), nativeMessage: message => {
+    if (message.phase === "result") { results++; return {status: "accepted"}; }
+    if (message.phase !== "pull") return undefined;
+    if (++pulls === 1) { entered(); return pendingReply; }
+    return {status: "claimed", profile: browser.profile, instance: browser.instance,
+      request: {v: 5, id: "b".repeat(32), operation: "front_open", payload: {url: "https://example.org/"},
+        expires: browser.now() + 5000}};
+  }});
+  const pending = browser.runTick();
+  await started;
+  browser.schedule();
+  assert.deepEqual(browser.pendingTicks(), []);
+  release({status: "busy"});
+  await pending;
+  assert.equal(pulls, 1);
+  assert.equal(results, 0);
+  assert.equal(browser.counters().creates, 0);
+  browser.schedule();
+  assert.deepEqual(browser.pendingTicks(), [35]);
+  await browser.runTick();
+  assert.equal(pulls, 2);
+  assert.equal(results, 1);
+  assert.equal(browser.counters().creates, 1);
+  assert.deepEqual(browser.pendingTicks(), [1000]);
 });
 
 test("disable during the initial permission check prevents dispatch", async () => {
