@@ -32,6 +32,7 @@ WAKE_WAIT = 2
 WAKE_POLL = 0.05
 RECONNECT_WAIT = 32  # The extension schedules its native reconnect after 30 seconds.
 RECONNECT_POLL = 0.25
+CLOSE_CONFIRM_WAIT = 5
 REPLAYABLE = frozenset(("status", "find", "window_snapshot", "list", "read", "capture"))
 REPLAYABLE_PAGE = frozenset(("info", "html", "snapshot", "extract", "wait"))
 recovery_available = ContextVar("chrome_recovery_available", default=True)
@@ -229,10 +230,50 @@ def request(operation, payload, timeout):
     return request_with_recovery(operation, payload, timeout, scoped=False)
 
 
+def request_packet(operation, payload, deadline):
+    message_id = secrets.token_hex(16)
+    return message_id, frame({"v": PROTOCOL, "id": message_id, "operation": operation, "payload": payload,
+                              "expires": int((time.time() + max(0, deadline - time.monotonic())) * 1000)})
+
+
+def matching_reply(reply, message_id):
+    return type(reply.get("v")) is int and reply["v"] == PROTOCOL and reply.get("id") == message_id
+
+
+def send_packet(client, data, deadline):
+    client.sendall(data)
+    return receive(client.fileno(), deadline)
+
+
+def confirm_windowless_close(profile, request_deadline):
+    if profile is None:
+        return False
+    deadline = min(request_deadline, time.monotonic()) + CLOSE_CONFIRM_WAIT
+    try:
+        remaining_time(deadline)
+        if verified_wake_profile() != profile:
+            return False
+        remaining_time(deadline)
+        with ExitStack() as stack:
+            client = stack.enter_context(woken_client(deadline, profile=profile))
+            if client is None:
+                client = stack.enter_context(reconnect_client(deadline))
+            if client is None or verified_wake_profile() != profile:
+                return False
+            client.settimeout(remaining_time(deadline))
+            message_id, data = request_packet("window_snapshot", {}, deadline)
+            reply = send_packet(client, data, deadline)
+            return (matching_reply(reply, message_id) and reply.get("status") == "ok"
+                    and reply.get("windows") == [] and reply.get("can_create_window") is True
+                    and "last_focused_ref" not in reply)
+    except (OSError, EOFError, ValueError, RecursionError):
+        return False
+
+
 def request_with_recovery(operation, payload, timeout, *, scoped=True, wait=True):
     """Call the installed extension without Apple Events or launching Chrome.
 
-    Only the local wake operation may request a silent profile load before status.
+    The local wake operation and close EOF confirmation may request a silent profile load.
     The timeout is in seconds. Transport failures never replay uncertain writes.
     """
     wake = isinstance(operation, str) and operation == "wake"
@@ -245,19 +286,16 @@ def request_with_recovery(operation, payload, timeout, *, scoped=True, wait=True
     if (not isinstance(operation, str) or operation not in OPERATIONS or not isinstance(payload, dict)
             or type(timeout) not in (int, float) or not 0 < timeout <= 86400):
         return {"status": "invalid_request"}
-    deadline = time.monotonic() + timeout
+    request_deadline = deadline = time.monotonic() + timeout
     overall_deadline = deadline + RECONNECT_WAIT
     kind = payload.get("kind")
+    close = operation == "close" or (operation == "tab" and kind == "close")
     replayable = operation in REPLAYABLE or (operation == "page" and isinstance(kind, str) and kind in REPLAYABLE_PAGE)
     dispatched = False
+    close_profile = None
     # Validate before checking transport, including when the extension is absent.
-    def packet(deadline):
-        message_id = secrets.token_hex(16)
-        return message_id, frame({"v": PROTOCOL, "id": message_id, "operation": operation, "payload": payload,
-                                  "expires": int((time.time() + max(0, deadline - time.monotonic())) * 1000)})
-
     try:
-        message_id, data = packet(deadline)
+        message_id, data = request_packet(operation, payload, deadline)
     except (TypeError, ValueError, RecursionError):
         return {"status": "invalid_request"}
 
@@ -279,11 +317,14 @@ def request_with_recovery(operation, payload, timeout, *, scoped=True, wait=True
         return None
 
     def send(client):
-        nonlocal dispatched
+        nonlocal dispatched, close_profile
+        if close:
+            # Native sockets do not report a profile directory; require the same
+            # uniquely verified regular profile both before and after reconnect.
+            close_profile = verified_wake_profile()
         client.settimeout(remaining_time(deadline))
         dispatched = True  # sendall can fail after writing only part of the frame.
-        client.sendall(data)
-        return receive(client.fileno(), deadline)
+        return send_packet(client, data, deadline)
 
     try:
         try:
@@ -318,10 +359,10 @@ def request_with_recovery(operation, payload, timeout, *, scoped=True, wait=True
                 deadline = min(overall_deadline, deadline + time.monotonic() - start)
                 if time.monotonic() >= deadline:
                     return no_connection()
-                message_id, data = packet(deadline)
+                message_id, data = request_packet(operation, payload, deadline)
                 reply = send(client)
         # A received reply, even if malformed or rejected, is never replayed.
-        if type(reply.get("v")) is not int or reply["v"] != PROTOCOL or reply.get("id") != message_id:
+        if not matching_reply(reply, message_id):
             # A mismatched host or worker rejects before dispatch; never replay.
             mismatch = (type(reply.get("v")) is int and reply["v"] > 0 and reply.get("id") == message_id
                         and (reply.get("status") == "protocol_mismatch"
@@ -345,6 +386,8 @@ def request_with_recovery(operation, payload, timeout, *, scoped=True, wait=True
     except AmbiguousConnection:
         return {"status": "cleanup_unconfirmed" if operation == "close" else "ambiguous"}
     except (OSError, EOFError, ValueError, RecursionError) as error:
+        if close and dispatched and isinstance(error, EOFError) and confirm_windowless_close(close_profile, request_deadline):
+            return {"status": "closed" if operation == "close" else "ok"}
         if operation == "close":
             return {"status": "cleanup_unconfirmed"}
         if operation in ("open", "front_open") and dispatched:
@@ -717,15 +760,19 @@ def notify_running_chrome(profile, deadline):
         return False
 
 
-@contextmanager
-def woken_client(deadline):
+def verified_wake_profile():
     if sys.platform != "darwin":
-        yield None
-        return
+        return None
     try:
-        profile = wake_profile()
+        return wake_profile()
     except (AttributeError, IndexError, KeyError, OSError, RecursionError, SyntaxError, TypeError, ValueError):
-        profile = None
+        return None
+
+
+@contextmanager
+def woken_client(deadline, *, profile=None):
+    if profile is None:
+        profile = verified_wake_profile()
     if profile is not None:
         # A host may have already connected while checking on-disk setup.
         with connected_client(deadline) as client:

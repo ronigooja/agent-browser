@@ -146,6 +146,7 @@ class BackgroundTest(unittest.TestCase):
             with self.subTest(operation=operation):
                 client = Mock()
                 with patch.object(bridge, "connected_client", return_value=nullcontext(client)) as connect, \
+                        patch.object(bridge, "verified_wake_profile", return_value=None), \
                         patch.object(bridge, "receive", side_effect=EOFError):
                     self.assertEqual(bridge.request(operation, {}, 3), {"status": status})
                 connect.assert_called_once()
@@ -296,7 +297,7 @@ class BackgroundTest(unittest.TestCase):
             ("list", None, True, "ok"), ("read", None, True, "target_changed"),
             ("page", "extract", True, "target_changed"), ("capture", None, True, "target_changed"),
             ("open", None, False, "open_unconfirmed"), ("front_open", None, False, "open_unconfirmed"),
-            ("close", None, False, "cleanup_unconfirmed"), ("tab", "navigate", False, "action_unconfirmed"),
+            ("tab", "navigate", False, "action_unconfirmed"), ("tab", "activate", False, "action_unconfirmed"),
             ("page", "fill", False, "action_unconfirmed"), ("page", "select", False, "action_unconfirmed"),
             ("page", "scroll", False, "action_unconfirmed"), ("capture_chunk", None, False, "disconnected"),
         ):
@@ -308,9 +309,11 @@ class BackgroundTest(unittest.TestCase):
                         patch.object(bridge, "staged_update_required", return_value=False), \
                         patch.object(bridge, "connected_client", return_value=nullcontext(client)), \
                         patch.object(bridge, "reconnect_client", return_value=nullcontext(recovered)) as reconnect, \
+                        patch.object(bridge, "verified_wake_profile") as verify, \
                         patch.object(bridge.secrets, "token_hex", side_effect=["1" * 32, "2" * 32]), \
                         patch.object(bridge, "receive", side_effect=[EOFError(), {"v": bridge.PROTOCOL, "id": "2" * 32, "status": status}]):
                     self.assertEqual(bridge.request(operation, payload, 5)["status"], status)
+                verify.assert_not_called()
                 client.sendall.assert_called_once()
                 if replay:
                     reconnect.assert_called_once()
@@ -319,6 +322,89 @@ class BackgroundTest(unittest.TestCase):
                 else:
                     reconnect.assert_not_called()
                     recovered.sendall.assert_not_called()
+
+    def test_close_eof_requires_one_matching_zero_window_snapshot(self):
+        profile, _, _, _ = self.stage_wake_setup()
+        empty = {"status": "ok", "windows": [], "can_create_window": True}
+        for operation, payload, confirmed, uncertain in (
+            ("tab", {"kind": "close", "ref": "original", "expected_url": "https://example.com/"},
+             "ok", "action_unconfirmed"),
+            ("close", {"ref": "original", "ownership": "owner"}, "closed", "cleanup_unconfirmed"),
+        ):
+            for case, snapshot in (
+                ("empty", empty),
+                ("window present", dict(empty, windows=[{"ref": "window"}])),
+                ("ineligible window present", dict(empty, can_create_window=False)),
+                ("no reconnect", None),
+                ("snapshot error", {"status": "window_snapshot_unavailable"}),
+                ("malformed windows", dict(empty, windows={})),
+                ("malformed flag", dict(empty, can_create_window=1)),
+                ("malformed last focused ref", dict(empty, last_focused_ref="window")),
+                ("wrong reply id", dict(empty, id="wrong")),
+                ("snapshot EOF", EOFError()),
+            ):
+                with self.subTest(operation=operation, case=case):
+                    client, recovered = Mock(), Mock()
+                    connection = recovered if snapshot is not None else None
+                    reply = ({"v": bridge.PROTOCOL, "id": "2" * 32, **snapshot}
+                             if isinstance(snapshot, dict) else snapshot)
+                    with patch.object(bridge, "connected_client", side_effect=[
+                            nullcontext(client), nullcontext(None), *([nullcontext(recovered)] if connection else []),
+                         ]) as connect, \
+                            patch.object(bridge, "notify_running_chrome", return_value=connection is not None) as notify, \
+                            patch.object(bridge, "reconnect_client", return_value=nullcontext(None)) as reconnect, \
+                            patch.object(bridge.secrets, "token_hex", side_effect=["1" * 32, "2" * 32]), \
+                            patch.object(bridge, "receive", side_effect=[EOFError(), reply]) as receive:
+                        result = bridge.request_with_recovery(operation, payload, 1)
+                    self.assertEqual(result, {"status": confirmed if case == "empty" else uncertain})
+                    client.sendall.assert_called_once()
+                    original = json.loads(client.sendall.call_args.args[0][4:])
+                    self.assertEqual((original["operation"], original["payload"]), (operation, payload))
+                    request_deadline, confirm_deadline = [call.args[0] for call in connect.call_args_list[:2]]
+                    self.assertLessEqual(confirm_deadline, request_deadline + bridge.CLOSE_CONFIRM_WAIT)
+                    notify.assert_called_once()
+                    self.assertEqual(notify.call_args.args[0], profile.name)
+                    self.assertLessEqual(notify.call_args.args[1], confirm_deadline)
+                    if connection is None:
+                        reconnect.assert_called_once_with(confirm_deadline)
+                        recovered.sendall.assert_not_called()
+                        receive.assert_called_once()
+                    else:
+                        reconnect.assert_not_called()
+                        recovered.sendall.assert_called_once()
+                        snapshot_request = json.loads(recovered.sendall.call_args.args[0][4:])
+                        self.assertEqual((snapshot_request["operation"], snapshot_request["payload"]),
+                                         ("window_snapshot", {}))
+                        self.assertNotEqual(snapshot_request["id"], original["id"])
+                        self.assertEqual(receive.call_count, 2)
+                        self.assertEqual(receive.call_args.args[1], confirm_deadline)
+
+    def test_close_eof_does_not_snapshot_in_another_or_ambiguous_profile(self):
+        client = Mock()
+        for profiles in ([None, "Default"], ["Default", "Profile 2"], ["Default", "Default", None]):
+            with self.subTest(profiles=profiles), \
+                    patch.object(bridge, "verified_wake_profile", side_effect=profiles), \
+                    patch.object(bridge, "connected_client", return_value=nullcontext(client)), \
+                    patch.object(bridge, "woken_client", return_value=nullcontext(Mock())) as wake, \
+                    patch.object(bridge, "receive", side_effect=EOFError) as receive:
+                client.reset_mock()
+                self.assertEqual(bridge.request("tab", {"kind": "close"}, 1), {"status": "action_unconfirmed"})
+                client.sendall.assert_called_once()
+                receive.assert_called_once()
+                self.assertEqual(wake.call_count, int(len(profiles) == 3))
+
+    def test_close_failures_other_than_eof_do_not_send_a_snapshot(self):
+        for operation, payload, status in (("tab", {"kind": "close"}, "action_unconfirmed"),
+                                           ("close", {}, "cleanup_unconfirmed")):
+            for error in (TimeoutError, ConnectionResetError, ValueError):
+                with self.subTest(operation=operation, error=error), \
+                        patch.object(bridge, "connected_client", return_value=nullcontext(Mock())), \
+                        patch.object(bridge, "verified_wake_profile", return_value="Default"), \
+                        patch.object(bridge, "woken_client") as wake, \
+                        patch.object(bridge, "receive", side_effect=error) as receive:
+                    self.assertEqual(bridge.request(operation, payload, 1), {"status": status})
+                    receive.assert_called_once()
+                    wake.assert_not_called()
 
     def test_reconnect_client_waits_only_until_deadline(self):
         now = [100.0]

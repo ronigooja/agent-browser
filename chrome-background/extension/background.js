@@ -165,15 +165,6 @@ async function currentTab(state, entry) {
     window.id === tab.windowId && tab.id === entry.id ? tab : null;
 }
 
-async function removedTab(id) {
-  try {
-    await chrome.tabs.get(id);
-    return false;
-  } catch (error) {
-    return typeof error?.message === "string" && error.message === `No tab with id: ${id}.`;
-  }
-}
-
 function changed(url) {
   return { status: "target_changed", ...(url ? { final_url: url.href } : {}) };
 }
@@ -478,7 +469,7 @@ async function tabOperation(state, data, expires) {
       return { status: "ok", tab: state.describe(after, httpURL(after.url)) };
     }
     await chrome.tabs.remove(entry.id);
-    if (!await removedTab(entry.id)) return { status: "action_unconfirmed" };
+    if (!state.active() || Date.now() >= expires) return { status: "action_unconfirmed" };
     state.forget(entry.id);
     return { status: "ok" };
   } catch (_) { return { status: "action_unconfirmed" }; }
@@ -574,7 +565,8 @@ async function windowSnapshot(state, expires) {
   let changed = false;
   const stop = state.observe(() => { changed = true; });
   try {
-    const windows = await chrome.windows.getAll({ populate: true });
+    // The default includes only normal and popup windows, not every visible type.
+    const windows = await chrome.windows.getAll({ populate: true, windowTypes: ["normal", "popup", "panel", "app", "devtools"] });
     const focused = focusedWindow(windows);
     const eligible = windows.filter(normalWindow);
     const last = await chrome.windows.getLastFocused({ windowTypes: ["normal"] }).catch(() => null);
@@ -678,11 +670,10 @@ async function closeOwned(state, { ref, ownership }, expires) {
       tab.active !== false || tab.highlighted !== false) return { status: "cleanup_unconfirmed" };
   try {
     // Chrome has no atomic remove-if-inactive operation. Keep the last tab check
-    // adjacent to dispatch; verify the outcome directly after dispatch.
+    // adjacent to dispatch, and report any observed adoption during it as uncertain.
     await chrome.tabs.remove(tab.id);
-    if (!await removedTab(tab.id)) return { status: "cleanup_unconfirmed" };
     state.forget(tab.id);
-    return { status: entry.adoption === adoption ? "closed" : "cleanup_unconfirmed" };
+    return { status: entry.adoption === adoption && state.active() ? "closed" : "cleanup_unconfirmed" };
   } catch (_) {
     return { status: "cleanup_unconfirmed" };
   }

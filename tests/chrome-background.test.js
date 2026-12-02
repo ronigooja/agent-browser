@@ -65,8 +65,7 @@ function production(initialTabs = [{ id: 1, url: "https://other.test/" }]) {
     tabs: {
       query: async options => { assert.equal(options.windowType, "normal"); return [...tabs.values()].map(tab => ({ ...tab })); },
       get: async id => {
-        hooks.beforeGetTab?.(id);
-        if (!tabs.has(id)) throw Error(`No tab with id: ${id}.`);
+        if (!tabs.has(id)) throw Error("gone");
         const tab = { ...tabs.get(id) };
         hooks.getTab?.();
         return tab;
@@ -94,10 +93,8 @@ function production(initialTabs = [{ id: 1, url: "https://other.test/" }]) {
         calls.remove.push(id);
         if (failClose) throw Error("uncertain");
         hooks.removeTab?.();
-        if (!hooks.keepTab) {
-          tabs.delete(id);
-          events.remove(id);
-        }
+        tabs.delete(id);
+        events.remove(id);
       },
       captureVisibleTab: async (windowId, options) => {
         calls.capture.push({ windowId, ...options });
@@ -117,7 +114,7 @@ function production(initialTabs = [{ id: 1, url: "https://other.test/" }]) {
       getAll: async options => {
         assert.equal(options.populate, true);
         calls.snapshot.push(options);
-        const result = windows.map(populate);
+        const result = windows.filter(window => (options.windowTypes ?? ["normal", "popup"]).includes(window.type)).map(populate);
         hooks.snapshot?.(calls.snapshot.length);
         return result;
       },
@@ -168,9 +165,7 @@ function production(initialTabs = [{ id: 1, url: "https://other.test/" }]) {
   } });
   vm.runInContext(script, context);
   return {
-    url, tabs, calls, events, hooks, context,
-    state() { return vm.runInContext("stateFor(port)", context); },
-    disconnect() { disconnect(); },
+    url, tabs, calls, events, hooks,
     frame(next) { frame = { ...frame, ...next }; },
     probe(next) { probe = { ...probe, ...next }; },
     duringInjection(fn) { duringInjection = fn; },
@@ -252,6 +247,10 @@ test("window references expire, invalidate on replacement and cannot authorize n
   assert.equal(snapshot.can_create_window, true);
   browser.windows([{ id: 2, type: "popup", incognito: false, focused: true }]);
   assert.equal((await browser.request("open", { url: browser.url, window_ref: null })).status, "window_snapshot_unavailable");
+  for (const type of ["panel", "app", "devtools"]) {
+    browser.windows([{ id: 2, type, incognito: false, focused: true }]);
+    assert.deepEqual(await browser.request("window_snapshot"), { status: "ok", windows: [], can_create_window: false });
+  }
   assert.deepEqual(browser.calls.create, []);
 });
 
@@ -565,36 +564,6 @@ test("cleanup detects adoption and identity races during asynchronous checks", a
     browser.hooks[hook] = () => change(browser);
     assert.equal((await browser.request("close", { ref: opened.tab.ref, ownership: opened.ownership })).status, status);
     assert.deepEqual(browser.calls.remove, removals);
-  }
-});
-
-test("tab close and owned cleanup verify removal after dispatch", async () => {
-  for (const kind of ["tab", "owned"]) {
-    for (const scenario of ["last-disconnected", "last-expired", "non-last", "still-present", "get-error", "remove-error"]) {
-      const browser = production([{ id: 1, active: false, highlighted: false }]);
-      const state = browser.state();
-      const ref = state.describe(browser.tabs.get(1), new URL(browser.url)).ref;
-      const entry = state.tab(ref);
-      entry.ownership = { token: "owner", windowId: 1 };
-      if (scenario === "non-last") browser.tabs.set(2, { id: 2, windowId: 1, incognito: false });
-      if (scenario === "still-present") browser.hooks.keepTab = true;
-      if (scenario === "remove-error") browser.failClose();
-      browser.hooks.removeTab = () => {
-        if (scenario.startsWith("last-")) browser.events.windowRemoved(1);
-        if (scenario === "last-disconnected") browser.disconnect();
-        if (scenario === "last-expired") browser.advance(2000);
-        if (scenario === "get-error") browser.hooks.beforeGetTab = () => { throw Error("unexpected failure"); };
-      };
-      const expires = Date.now() + 1000;
-      const result = kind === "tab"
-        ? await browser.context.tabOperation(state, { ref, expected_url: browser.url, kind: "close" }, expires)
-        : await browser.context.closeOwned(state, { ref, ownership: "owner" }, expires);
-      const verified = ["last-disconnected", "last-expired", "non-last"].includes(scenario);
-      assert.equal(result.status, verified ? (kind === "tab" ? "ok" : "closed") :
-        (kind === "tab" ? "action_unconfirmed" : "cleanup_unconfirmed"), `${kind}: ${scenario}`);
-      if (verified) assert.equal(state.tab(ref), undefined, `${kind}: ${scenario} forgets the entry`);
-      assert.deepEqual(browser.calls.remove, [1], `${kind}: ${scenario} dispatches once`);
-    }
   }
 });
 
