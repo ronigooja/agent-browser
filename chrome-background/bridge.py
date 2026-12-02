@@ -33,6 +33,7 @@ WAKE_POLL = 0.05
 RECONNECT_WAIT = 32  # The extension schedules its native reconnect after 30 seconds.
 RECONNECT_POLL = 0.25
 CLOSE_CONFIRM_WAIT = 5
+OPEN_RECONCILE_EXTRA_BUDGET = 8  # Includes time to execute the read-only find.
 REPLAYABLE = frozenset(("status", "find", "window_snapshot", "list", "read", "capture"))
 REPLAYABLE_PAGE = frozenset(("info", "html", "snapshot", "extract", "wait"))
 recovery_available = ContextVar("chrome_recovery_available", default=True)
@@ -270,7 +271,7 @@ def confirm_windowless_close(profile, request_deadline):
         return False
 
 
-def request_with_recovery(operation, payload, timeout, *, scoped=True, wait=True):
+def request_with_recovery(operation, payload, timeout, *, scoped=True, wait=True, reconcile_open=False):
     """Call the installed extension without Apple Events or launching Chrome.
 
     The local wake operation and close EOF confirmation may request a silent profile load.
@@ -286,8 +287,14 @@ def request_with_recovery(operation, payload, timeout, *, scoped=True, wait=True
     if (not isinstance(operation, str) or operation not in OPERATIONS or not isinstance(payload, dict)
             or type(timeout) not in (int, float) or not 0 < timeout <= 86400):
         return {"status": "invalid_request"}
+    reconnect_wait = RECONNECT_WAIT if not scoped or recovery_available.get() else 0
+    if reconcile_open and operation == "find" and not reconnect_wait:
+        # Use whatever remains of the normal recovery allowance first. When
+        # it was already spent, only this find gets a short fallback budget.
+        timeout = min(timeout, OPEN_RECONCILE_EXTRA_BUDGET)
+        reconnect_wait = OPEN_RECONCILE_EXTRA_BUDGET - timeout
     request_deadline = deadline = time.monotonic() + timeout
-    overall_deadline = deadline + RECONNECT_WAIT
+    overall_deadline = deadline + reconnect_wait
     kind = payload.get("kind")
     close = operation == "close" or (operation == "tab" and kind == "close")
     replayable = operation in REPLAYABLE or (operation == "page" and isinstance(kind, str) and kind in REPLAYABLE_PAGE)
@@ -300,7 +307,7 @@ def request_with_recovery(operation, payload, timeout, *, scoped=True, wait=True
         return {"status": "invalid_request"}
 
     def can_recover():
-        return wait and not wake and (not scoped or recovery_available.get())
+        return wait and not wake and reconnect_wait > 0
 
     def no_connection():
         if operation == "close":
@@ -353,7 +360,7 @@ def request_with_recovery(operation, payload, timeout, *, scoped=True, wait=True
             if scoped:
                 recovery_available.set(False)
             start = time.monotonic()
-            with reconnect_client(min(overall_deadline, start + RECONNECT_WAIT)) as client:
+            with reconnect_client(min(overall_deadline, start + reconnect_wait)) as client:
                 if client is None:
                     return no_connection()
                 deadline = min(overall_deadline, deadline + time.monotonic() - start)

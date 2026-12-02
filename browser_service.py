@@ -36,6 +36,8 @@ BLOCKERS = {
     "browser_error": "Could not verify a valid response from the selected browser.",
     "backend_unavailable": "The production extension transport for the selected browser is unavailable. No browser operation was attempted.",
 }
+INFERRED_OPEN_NOTE = ("The open request was not replayed. Tab creation was inferred from an exact-URL match after "
+                      "the browser could not confirm the open. No cleanup token is available; cleanup is not automatic.")
 SAFARI_RESTORE_BLOCKERS = frozenset(("extension_required", "extension_pending", "extension_disconnected",
                                    "extension_ambiguous", "permission_required", "profile_required",
                                    "binding_unavailable", "private_access_enabled_or_unverified", "busy",
@@ -223,13 +225,16 @@ class BrowserService:
         self.owned = Capabilities(clock, 3600, 256)
         self.resumes = Capabilities(clock, 3600, 256)
 
-    def request(self, browser, operation, payload=None, timeout=REQUEST_TIMEOUT, *, before_wake=False):
+    def request(self, browser, operation, payload=None, timeout=REQUEST_TIMEOUT, *, before_wake=False,
+                reconcile_open=False):
         backend = self.backends.get(browser)
         if backend is None:
             return {"status": "backend_unavailable"}
         try:
             if before_wake and hasattr(backend, "initial_status"):
                 reply = backend.initial_status(timeout)
+            elif reconcile_open and hasattr(backend, "find_after_unconfirmed_open"):
+                reply = backend.find_after_unconfirmed_open(payload, timeout)
             else:
                 reply = backend.request(operation, payload or {}, timeout)
         except TimeoutError:
@@ -255,8 +260,9 @@ class BrowserService:
                 state = self.request(browser, "status")
         return state
 
-    def find(self, browser, url, include_private=False):
-        reply = self.request(browser, "find", {"url": url, **({"include_private": True} if browser == "safari" and include_private else {})})
+    def find(self, browser, url, include_private=False, *, reconcile_open=False):
+        reply = self.request(browser, "find", {"url": url, **({"include_private": True} if browser == "safari" and include_private else {})},
+                             reconcile_open=reconcile_open)
         if reply["status"] == "tab_ambiguous":
             return [], result("tab_ambiguous", browser, "The browser could not identify a unique tab. No page content was returned.")
         if reply["status"] != "ok":
@@ -271,20 +277,38 @@ class BrowserService:
             raise ValueError("Non-unique tab refs")
         return tabs, None
 
-    def open_background(self, browser, url):
+    def open_background(self, browser, url, pre_open_tabs):
         snapshot = self.request(browser, "window_snapshot")
         window_ref, failure = select_window(browser, snapshot)
         if browser == "safari" and failure == "no_regular_window" and snapshot["status"] == "ok":
             return self.restore_safari_personal(url)
         if failure:
             return dict(snapshot, status=failure), None
-        return self.open_in_window(browser, url, window_ref), None
+        return self.open_in_window(browser, url, window_ref, pre_open_tabs)
 
-    def open_in_window(self, browser, url, window_ref):
+    def open_in_window(self, browser, url, window_ref, pre_open_tabs):
         reply = self.request(browser, "open", {"url": url, "window_ref": window_ref})
         if reply["status"] == "ok" and reply.get("created") is not True:
-            return {"status": "browser_error"}
-        return reply
+            return {"status": "browser_error"}, None
+        if browser != "chrome" or reply["status"] != "open_unconfirmed":
+            return reply, None
+        # Never replay the open. A single read-only find can infer creation, not ownership.
+        try:
+            tabs, failure = self.find(browser, url, reconcile_open=True)
+        except ValueError:
+            tabs, failure = [], True
+        if not failure:
+            old_refs = {tab.ref for tab in pre_open_tabs}
+            expected = url_key(url)
+            matches = [tab for tab in tabs if not tab.private and tab.ref not in old_refs
+                       and not url_mismatch(tab.url, expected, "exact")]
+            if len(matches) == 1:
+                tab = matches[0]
+                return {"status": "ok", "created": True, "inferred_open": True, "message": INFERRED_OPEN_NOTE,
+                        "tab": {"ref": tab.ref, "url": tab.url, "title": tab.title}}, None
+        failure = blocker(browser, reply)
+        failure["message"] += " A tab may have been created. Use browser_tabs with action list instead of retrying."
+        return None, failure
 
     def restore_safari_personal(self, url):
         """Open the target once; trust only a verified Personal open and handback."""
@@ -413,9 +437,11 @@ class BrowserService:
         tabs, failure = ([], None) if redirect_tracking else self.find(browser, url, include_private=mode == "session_tab")
         if failure:
             return failure
+        pre_open_tabs = tabs
         if mode != "session_tab":
             tabs = [tab for tab in tabs if not tab.private]
         created = owned is not None
+        confirmed = candidate is not None
         if redirect_tracking:
             # The original URL is now a navigation anchor, not necessarily the tab's address.
             tab = Tab(owned.ref, url, "")
@@ -442,7 +468,7 @@ class BrowserService:
                     return self.choose(browser, alternate, url, policy, scope, False)
                 if mode != "public_background":
                     return result("open_tab_required", browser, "Ask the user to open the exact URL in the intended browser/profile, then try again.")
-                opened, failure = self.open_background(browser, url)
+                opened, failure = self.open_background(browser, url, pre_open_tabs)
                 if failure:
                     return failure
                 if opened["status"] != "ok":
@@ -452,21 +478,27 @@ class BrowserService:
                     return mismatch(browser, "unexpected_private_tab")
                 if any(existing.ref == tab.ref for existing in tabs):
                     return mismatch(browser, "created_tab_already_present")
-                created = True
-                redirect_tracking = browser == "chrome" and opened.get("redirect_tracking") is True
+                inferred = browser == "chrome" and opened.get("inferred_open") is True
+                # Report inferred creation without enabling created-tab navigation behavior.
+                created = not inferred
+                redirect_tracking = created and browser == "chrome" and opened.get("redirect_tracking") is True
                 fields["tab_disposition"] = "created"
                 marker = opened.get("ownership")
-                if isinstance(marker, str) and 0 < len(marker) <= 4096:
+                if created and isinstance(marker, str) and 0 < len(marker) <= 4096:
                     token = self.owned.issue(scope, Owned(browser, url, tab.ref, marker, redirect_tracking))
                     if token:
                         fields["cleanup_token"] = token
                 if "cleanup_token" not in fields:
-                    fields["cleanup_note"] = "The created tab cannot be safely closed automatically; leave it open."
+                    fields["cleanup_note"] = (opened["message"] if inferred else
+                                              "The created tab cannot be safely closed automatically; leave it open.")
+                if inferred:
+                    policy = "exact"
+                    confirmed = True  # Keep the reconciled ref and address pinned for this read.
                 reason = url_mismatch(tab.url, expected, "exact" if browser == "safari" else policy)
                 if reason and not redirect_tracking:
                     return (safari_observed_address(reason, tab.url) if browser == "safari"
                             else mismatch(browser, reason, tab.url))
-        return self.read_tab(args, browser, url, expected, policy, tab, created, candidate is not None, redirect_tracking)
+        return self.read_tab(args, browser, url, expected, policy, tab, created, confirmed, redirect_tracking)
 
     def read_tab(self, args, browser, url, expected, policy, tab, created, confirmed, redirect_tracking=False):
         payload = {"ref": tab.ref, "expected_url": with_root_path(url) if redirect_tracking else tab.url}

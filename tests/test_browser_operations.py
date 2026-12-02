@@ -18,7 +18,8 @@ class Backend:
 
     def request(self, operation, payload, timeout):
         self.calls.append((operation, payload))
-        return self.replies[operation]
+        reply = self.replies[operation]
+        return reply.pop(0) if isinstance(reply, list) else reply
 
 
 class BrowserOperationTest(unittest.TestCase):
@@ -76,6 +77,46 @@ class BrowserOperationTest(unittest.TestCase):
         self.assertIn("cleanup_token", created)
         self.backend.replies["close"] = {"status": "closed"}
         self.assertEqual(self.service.cleanup({"cleanup_token": created["cleanup_token"]}, self.scope)["status"], "closed")
+
+    def test_chrome_unconfirmed_background_open_reconciles_like_read_page(self):
+        old = dict(TAB, ref="known:tab", url=URL + "?old")
+        for name, after in (
+            ("one", {"status": "ok", "tabs": [dict(old, url=URL), TAB]}),
+            ("known only", {"status": "ok", "tabs": [dict(old, url=URL)]}),
+            ("ambiguous", {"status": "ok", "tabs": [TAB, dict(TAB, ref="other:tab")]}),
+            ("disconnected", {"status": "disconnected"}),
+        ):
+            with self.subTest(name=name):
+                self.backend.calls.clear()
+                self.backend.replies.update({
+                    "find": [{"status": "ok", "tabs": [old]}, after],
+                    "window_snapshot": {"status": "ok", "can_create_window": True, "windows": []},
+                    "open": {"status": "open_unconfirmed"},
+                })
+                output = self.tabs("open_background", url=URL)
+                self.assertEqual([op for op, _ in self.backend.calls], ["status", "find", "window_snapshot", "open", "find"])
+                self.assertNotIn("cleanup_token", output)
+                if name == "one":
+                    self.assertEqual((output["status"], output["tab_disposition"], output["url"]), ("ok", "created", URL))
+                    self.assertIn("not replayed", output["cleanup_note"])
+                    self.assertEqual(self.page("info", output["tab_ref"])["status"], "ok")
+                    self.assertEqual(self.backend.calls[-1][1]["ref"], TAB["ref"])
+                else:
+                    self.assertEqual(output["status"], "open_unconfirmed")
+                    self.assertIn("instead of retrying", output["message"])
+                    self.assertNotIn("tab_ref", output)
+
+    def test_unconfirmed_foreground_and_safari_opens_are_not_reconciled(self):
+        self.backend.replies["front_open"] = {"status": "open_unconfirmed"}
+        self.assertEqual(self.tabs("open_foreground", url=URL)["status"], "action_unconfirmed")
+        self.assertEqual([op for op, _ in self.backend.calls], ["status", "front_open"])
+
+        self.other.replies.update({"find": {"status": "ok", "tabs": []}, "open": {"status": "open_unconfirmed"},
+                                   "window_snapshot": {"status": "ok", "can_create_window": False,
+                                                       "windows": [{"ref": "window", "focused": True, "ready": True}]}})
+        output = self.ops.tabs(dict(browser="safari", action="open_background", url=URL), self.scope)
+        self.assertEqual(output["status"], "action_unconfirmed")
+        self.assertEqual([op for op, _ in self.other.calls], ["status", "find", "window_snapshot", "open"])
 
     def test_approved_mutations_and_ambiguous_result_not_retried(self):
         ref = self.target()

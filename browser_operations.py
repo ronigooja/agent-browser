@@ -211,7 +211,7 @@ class BrowserOperations:
                     target = Target(browser, matches[0])
                     return result("ok", browser, tab_disposition="reused", **matches[0].candidate(),
                                   **self.issue(target, scope, candidate=True))
-                reply, failure = self.service.open_background(browser, url)
+                reply, failure = self.service.open_background(browser, url, tabs)
                 if failure:
                     return failure
             else:
@@ -242,8 +242,9 @@ class BrowserOperations:
             if type(created) is not bool:
                 return self.fail(browser, "action_unconfirmed")
             fields = {"tab_disposition": "created" if created else "reused", **tab.candidate()}
+            inferred = browser == "chrome" and action == "open_background" and reply.get("inferred_open") is True
             marker = reply.get("ownership")
-            if created and action == "open_background" and isinstance(marker, str) and 0 < len(marker) <= 4096:
+            if created and action == "open_background" and not inferred and isinstance(marker, str) and 0 < len(marker) <= 4096:
                 token = self.service.owned.issue(scope, Owned(browser, url, tab.ref, marker, reply.get("redirect_tracking") is True))
                 if token:
                     fields["cleanup_token"] = token
@@ -253,7 +254,8 @@ class BrowserOperations:
                 return result("target_changed", browser, PAGE_ERRORS["target_changed"], **fields)
             fields.update(self.issue(Target(browser, tab), scope, candidate=not created))
             if created and action == "open_background" and "cleanup_token" not in fields:
-                fields["cleanup_note"] = "The tab cannot be safely identified for automated cleanup; leave it open."
+                fields["cleanup_note"] = (reply["message"] if inferred else
+                                          "The tab cannot be safely identified for automated cleanup; leave it open.")
             message = ("An existing tab matched and was not activated. Confirm it before requesting activation."
                        if not created and action == "open_foreground" else None)
             return result("ok", browser, message, **fields)

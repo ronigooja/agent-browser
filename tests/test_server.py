@@ -12,7 +12,7 @@ from unittest.mock import patch
 
 from browser_backends import ChromeBackend, default_backends
 from browser_policy import sanitized_url, url_key, url_mismatch
-from browser_service import BrowserService, Tab, CONTENT_TIMEOUT
+from browser_service import BrowserService, Tab, BLOCKERS, CONTENT_TIMEOUT
 from server import MESSAGE_LIMIT, Server, serve
 
 
@@ -39,6 +39,7 @@ class Fake:
         self.update_required = False
         self.wake_state = "disconnected"
         self.tabs = [tab()]
+        self.find_replies = []
         self.pages = []
         self.window_snapshot = snapshot(window())
         self.opened = None
@@ -55,6 +56,8 @@ class Fake:
         if operation == "uninstall":
             return {"status": "uninstall_unverified"}
         if operation in ("find", "list"):
+            if operation == "find" and self.find_replies:
+                return self.find_replies.pop(0)
             return {"status": "ok", "tabs": self.tabs}
         if operation == "window_snapshot":
             return self.window_snapshot
@@ -147,6 +150,63 @@ class ServerTest(unittest.TestCase):
 
     def setup(self, action, browser="chrome", owner="test-session", **args):
         return self.call("setup_extension", {"action": action, "browser": browser, **args}, owner)
+
+    def test_unconfirmed_chrome_open_reads_a_single_new_exact_match_without_ownership(self):
+        self.chrome.tabs = []
+        self.chrome.opened = {"status": "open_unconfirmed"}
+        self.chrome.find_replies = [{"status": "ok", "tabs": rows} for rows in ([], [tab()])]
+        answer = self.read()
+        self.assertEqual((answer["status"], answer["tab_disposition"], answer["text"]),
+                         ("ok", "created", "Visible page text"))
+        self.assertIn("not replayed", answer["cleanup_note"])
+        self.assertIn("No cleanup token", answer["cleanup_note"])
+        self.assertNotIn("cleanup_token", answer)
+        self.assertNotIn("resume_token", answer)
+        self.assertEqual([op for op, _, _ in self.chrome.calls], ["status", "find", "window_snapshot", "open", "find", "read"])
+        self.assertEqual(self.chrome.calls[-1][1], {"ref": tab()["ref"], "expected_url": URL})
+
+    def test_unconfirmed_chrome_open_without_unique_new_exact_match_stays_unconfirmed(self):
+        old = tab(url="https://example.com/page?q=2#fragment")
+        for name, before, after in (
+            ("empty", [], {"status": "ok", "tabs": []}),
+            ("two", [], {"status": "ok", "tabs": [tab(), tab(ref="another:tab")]}),
+            ("known ref now at exact URL", [old], {"status": "ok", "tabs": [tab()]}),
+            ("disconnected", [], {"status": "disconnected"}),
+            ("added query", [], {"status": "ok", "tabs": [tab(url=ADDED)]}),
+            ("private", [], {"status": "ok", "tabs": [dict(tab(), private=True)]}),
+            ("malformed", [], {"status": "ok", "tabs": [tab(ref="")]}),
+            ("truncated", [], {"status": "ok", "tabs": [tab()], "truncated": True}),
+        ):
+            with self.subTest(name=name):
+                self.chrome.calls.clear()
+                self.chrome.opened = {"status": "open_unconfirmed"}
+                self.chrome.find_replies = [{"status": "ok", "tabs": before}, after]
+                answer = self.read(url_policy="allow_added_query")
+                self.assertEqual(answer["status"], "open_unconfirmed")
+                self.assertIn("instead of retrying", answer["message"])
+                self.assertEqual([op for op, _, _ in self.chrome.calls], ["status", "find", "window_snapshot", "open", "find"])
+
+    def test_reconciled_chrome_open_read_rejects_a_changed_document_even_with_added_query_policy(self):
+        for page in ({"final_url": ADDED, "redirected": True},
+                     {"read_guard": "tab_state_changed", "navigation_events": ["onBeforeNavigate", "onCommitted"]}):
+            with self.subTest(page=page):
+                self.chrome.calls.clear()
+                self.chrome.opened = {"status": "open_unconfirmed"}
+                self.chrome.find_replies = [{"status": "ok", "tabs": rows} for rows in ([], [tab()])]
+                self.chrome.pages = [{"status": "target_changed", **page}]
+                answer = self.read(url_policy="allow_added_query")
+                self.assertEqual(answer["status"], "target_changed")
+                self.assertIn("cleanup_note", answer)
+                self.assertNotIn("cleanup_token", answer)
+                self.assertNotIn("resume_token", answer)
+                self.assertEqual([op for op, _, _ in self.chrome.calls], ["status", "find", "window_snapshot", "open", "find", "read"])
+
+    def test_safari_unconfirmed_open_is_not_reconciled(self):
+        self.safari.tabs = []
+        self.safari.opened = {"status": "open_unconfirmed"}
+        answer = self.read("safari")
+        self.assertEqual(answer, {"status": "open_unconfirmed", "browser": "safari", "message": BLOCKERS["open_unconfirmed"]})
+        self.assertEqual([op for op, _, _ in self.safari.calls], ["status", "find", "window_snapshot", "open"])
 
     def test_created_chrome_initial_navigation_retry(self):
         changed = {"status": "target_changed", "read_guard": "tab_state_changed",

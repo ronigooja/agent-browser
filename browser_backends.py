@@ -32,6 +32,9 @@ class ChromeBackend(ExtensionBackend):
     def request(self, operation, payload, timeout):
         return self.bridge.request_with_recovery(operation, payload, timeout)
 
+    def find_after_unconfirmed_open(self, payload, timeout):
+        return self.bridge.request_with_recovery("find", payload, timeout, reconcile_open=True)
+
     def initial_status(self, timeout):
         # Let the dedicated windowless path try its silent wake before waiting.
         return self.bridge.request_with_recovery("status", {}, timeout, wait=False)

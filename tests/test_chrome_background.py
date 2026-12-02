@@ -292,6 +292,21 @@ class BackgroundTest(unittest.TestCase):
             client.sendall.assert_called_once()
             self.assertEqual(json.loads(client.sendall.call_args.args[0][4:])["payload"], payload)
 
+    def test_open_reconciliation_uses_remaining_reconnect_allowance_or_bounded_extra_wait(self):
+        for available, wait in ((True, 32), (False, 3)):
+            with self.subTest(available=available), bridge.recovery_scope():
+                bridge.recovery_available.set(available)
+                with patch.object(bridge, "RECONNECT_WAIT", 32), \
+                        patch.object(bridge.time, "monotonic", return_value=100), \
+                        patch.object(bridge, "connected_client", return_value=nullcontext(None)), \
+                        patch.object(bridge, "setup_state", return_value="loaded"), \
+                        patch.object(bridge, "staged_update_required", return_value=False), \
+                        patch.object(bridge, "reconnect_client", return_value=nullcontext(None)) as reconnect:
+                    self.assertEqual(bridge.request_with_recovery("find", {"url": "https://example.com"}, 5,
+                                                                  reconcile_open=True), {"status": "disconnected"})
+                    self.assertEqual(bridge.request_with_recovery("list", {}, 5), {"status": "disconnected"})
+                reconnect.assert_called_once_with(100 + wait)
+
     def test_interrupted_reads_replay_once_with_original_payload_but_writes_never_replay(self):
         for operation, kind, replay, status in (
             ("list", None, True, "ok"), ("read", None, True, "target_changed"),
