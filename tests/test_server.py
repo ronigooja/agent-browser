@@ -505,6 +505,14 @@ class ServerTest(unittest.TestCase):
         self.assertNotIn("cleanup_token", output)
         self.assertEqual([op for op, _, _ in self.safari.calls], ["status", "find", "window_snapshot", "personal_open_target_restore"])
 
+    def test_safari_personal_read_extension_not_fresh_remains_generic(self):
+        self.safari.created()
+        self.safari.window_snapshot = snapshot()
+        self.safari.personal_restore_reply = {"status": "safari_window_blocked", "reason": "extension_not_fresh"}
+        output = self.read("safari")
+        self.assertEqual((output["status"], output["reason"]), ("safari_window_blocked", "extension_not_fresh"))
+        self.assertEqual(output["message"], "Safari blocked opening the requested page in a new Personal window. No automatic retry was attempted.")
+
     def test_safari_personal_restore_is_not_used_for_existing_session_or_resumed_reads(self):
         self.safari.tabs = self.chrome.tabs = []
         self.safari.window_snapshot = self.chrome.window_snapshot = snapshot()
@@ -919,6 +927,17 @@ class ServerTest(unittest.TestCase):
         blocked = self.setup("front_open_restore", browser="safari", approved=True)
         self.assertEqual(blocked["reason"], "extension_windows_present")
         self.assertIs(blocked["dispatched"], False)
+
+    def test_safari_front_open_restore_personal_profile_message(self):
+        self.safari.front_restore_reply = {"status": "safari_window_blocked", "reason": "extension_not_fresh"}
+        reply = self.setup("front_open_restore", browser="safari", approved=True)
+        self.assertEqual((reply["status"], reply["reason"], reply["dispatched"]),
+                         ("safari_window_blocked", "extension_not_fresh", False))
+        self.assertIn("not available for the Personal profile", reply["message"])
+        self.assertIn("read_page(public_background)", reply["message"])
+        self.assertIn("browser_tabs(open_background)", reply["message"])
+        self.assertIn("creates the window automatically", reply["message"])
+        self.assertNotIn("reconnect", reply["message"].lower())
 
     def test_safari_window_diagnostic_never_sends_qualification(self):
         reasons = ("accessibility_query_failed", "quartz_snapshot_unavailable", "quartz_owner_unverified",

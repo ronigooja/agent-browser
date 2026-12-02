@@ -162,7 +162,9 @@ class Setup:
         if status == "safari_window_blocked":
             reason = reply.get("reason")
             if isinstance(reason, str) and reason in FRONT_WINDOW_BLOCKERS:
-                return result(status, "safari", FRONT_WINDOW_BLOCKERS[reason] + " No window creation request was sent.", reason=reason, dispatched=False)
+                message = ("front_open_restore is not available for the Personal profile. For a Personal profile with no windows, use read_page(public_background) or browser_tabs(open_background) to open the page; it creates the window automatically."
+                           if reason == "extension_not_fresh" else FRONT_WINDOW_BLOCKERS[reason])
+                return result(status, "safari", message + " No window creation request was sent.", reason=reason, dispatched=False)
         if status in ("extension_disconnected", "extension_required", "permission_required", "profile_required", "binding_unavailable", "busy"):
             return blocker("safari", reply)
         return result("safari_window_unconfirmed", "safari", "Could not verify the window outcome. Inspect Safari; no retry was sent.")
