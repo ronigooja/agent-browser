@@ -85,7 +85,10 @@ def mismatch(browser, reason, observed=None, **diagnostics):
         fields["observed_url"] = safe_url
     if reason in QUERY_RETRY:
         fields["retry_url_policy"] = "allow_added_query"
-    return result("target_changed", browser, "The target tab or document URL did not match. No page content was returned.", **fields)
+    message = ("The candidate token is unknown, expired, or does not match this browser, session, URL, or policy. List tabs or select a candidate with read_page again."
+               if reason == "candidate_unavailable" else
+               "The target tab or document URL did not match. No page content was returned.")
+    return result("target_changed", browser, message, **fields)
 
 
 def safari_observed_address(reason, observed):
@@ -369,7 +372,7 @@ class BrowserService:
         return result("tab_ambiguous", browser, "More than one tab matches. Ask the user which tab is intended; do not guess.",
                       candidate_count=len(matches), candidates=choices)
 
-    def read(self, args, scope):
+    def read(self, args, scope, list_candidates=None):
         allowed = {"browser", "url", "mode", "url_policy", "candidate_token", "resume_token",
                    "selector", "wait_for_selector", "include_links", "max_chars"}
         if not isinstance(args, dict) or args.keys() - allowed:
@@ -400,6 +403,10 @@ class BrowserService:
             raise ValueError("Choose safari or chrome.")
         candidate_token, resume_token = args.get("candidate_token"), args.get("resume_token")
         candidate = self.candidates.get(candidate_token, scope) if candidate_token else None
+        if candidate_token and candidate is None and list_candidates is not None:
+            target = list_candidates.get(candidate_token, scope)
+            if target is not None and target.browser == browser:
+                candidate = (browser, url, policy, target.tab.ref, target.tab.url, target.tab.private)
         if candidate_token and (candidate is None or candidate[:3] != (browser, url, policy)):
             return mismatch(browser, "candidate_unavailable")
         resume = self.resumes.get(resume_token, scope) if resume_token else None

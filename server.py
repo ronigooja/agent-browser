@@ -60,7 +60,7 @@ TOOLS = [
         "browser": enum(BROWSERS),
         "mode": enum(MODES, default=MODES[0], description="public_background: reuse a matching regular tab or open one in the background. existing_tab: never open a tab. session_tab: require a confirmed existing tab for login-dependent reads or an explicitly requested Safari private tab."),
         "url_policy": enum(POLICIES, default=POLICIES[0], description="allow_added_query permits only new query keys on the same origin, path and fragment; every requested key/value count must be preserved."),
-        "candidate_token": token("For session_tab only, from the returned candidate."),
+        "candidate_token": token("For session_tab only, from a read_page candidate or browser_tabs list in this session."),
         "resume_token": token("Same-session retry on the original created tab and requested URL. Use the suggested URL policy, if any."),
         "include_links": {"type": "boolean", "default": False},
         "selector": {"type": "string", "maxLength": 1000, "description": "Scope extraction to the first match."},
@@ -181,7 +181,7 @@ class Server:
                 recovery_scope = getattr(chrome, "recovery_scope", nullcontext)
                 with recovery_scope():
                     if name == "read_page":
-                        page = self.service.read(args, scope)
+                        page = self.service.read(args, scope, self.operations.candidates)
                     elif name == "cleanup_tab":
                         page = self.service.cleanup(args, scope, lane=lane)
                     elif name == "setup_extension":

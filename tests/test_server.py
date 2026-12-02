@@ -151,6 +151,46 @@ class ServerTest(unittest.TestCase):
     def setup(self, action, browser="chrome", owner="test-session", **args):
         return self.call("setup_extension", {"action": action, "browser": browser, **args}, owner)
 
+    def test_list_candidate_session_read_revalidates_safari_tab(self):
+        for private in (False, True):
+            with self.subTest(private=private):
+                self.safari.tabs = [dict(tab(), private=private)]
+                listed = self.call("browser_tabs", {"browser": "safari", "action": "list"})
+                token = listed["tabs"][0]["candidate_token"]
+                self.safari.calls.clear()
+                answer = self.read(browser="safari", mode="session_tab", candidate_token=token)
+                self.assertEqual(answer["status"], "ok")
+                self.assertEqual(self.safari.calls[1][0:2], ("find", {"url": URL, "include_private": True}))
+                self.safari.tabs = [dict(tab(url=ADDED), private=private)]
+                answer = self.read(browser="safari", mode="session_tab", candidate_token=token)
+                self.assertEqual(answer["status"], "target_changed")
+                self.safari.tabs = [dict(tab(), private=not private)]
+                answer = self.read(browser="safari", mode="session_tab", candidate_token=token)
+                self.assertEqual(answer["mismatch_reason"], "candidate_url_changed")
+                self.safari.tabs = [dict(tab(), private=private)]
+                answer = self.read(browser="safari", url=ADDED, mode="session_tab", candidate_token=token)
+                self.assertEqual(answer["status"], "target_changed")
+
+    def test_list_candidate_scope_browser_expiry_and_unknown(self):
+        listed = self.call("browser_tabs", {"browser": "safari", "action": "list"})
+        token = listed["tabs"][0]["candidate_token"]
+        for kwargs in ({"browser": "chrome"}, {"browser": "safari", "owner": "other"}):
+            with self.subTest(kwargs=kwargs):
+                answer = self.read(mode="session_tab", candidate_token=token, **kwargs)
+                self.assertEqual(answer["mismatch_reason"], "candidate_unavailable")
+                self.assertIn("unknown, expired", answer["message"])
+        self.clock.now += 301
+        for candidate in (token, "a" * 32):
+            answer = self.read(browser="safari", mode="session_tab", candidate_token=candidate)
+            self.assertEqual(answer["mismatch_reason"], "candidate_unavailable")
+            self.assertIn("unknown, expired", answer["message"])
+
+    def test_existing_tab_never_reads_private_listed_tab(self):
+        self.safari.tabs = [dict(tab(), private=True)]
+        answer = self.read(browser="safari", mode="existing_tab")
+        self.assertEqual(answer["status"], "open_tab_required")
+        self.assertNotIn("read", [call[0] for call in self.safari.calls])
+
     def test_unconfirmed_chrome_open_reads_a_single_new_exact_match_without_ownership(self):
         self.chrome.tabs = []
         self.chrome.opened = {"status": "open_unconfirmed"}
