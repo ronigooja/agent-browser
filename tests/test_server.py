@@ -1,7 +1,12 @@
+from contextlib import contextmanager, redirect_stderr, redirect_stdout
 import io
 import json
 from pathlib import Path
+from queue import Queue
+import sys
 import tempfile
+from threading import Barrier, Event, Thread
+import time
 import unittest
 from unittest.mock import patch
 
@@ -916,15 +921,16 @@ class ServerTest(unittest.TestCase):
 
     def test_chrome_setup_adapter_stages_without_launching_and_does_not_pollute_stdout(self):
         class Bridge:
-            def install(self, profile, *, open_settings):
+            def install(self, profile, *, open_settings, output):
                 self.args = profile, open_settings
-                print("installer guidance")
+                self.stdout = sys.stdout
+                print("installer guidance", file=output)
 
-        from contextlib import redirect_stderr, redirect_stdout
         bridge, out, err = Bridge(), io.StringIO(), io.StringIO()
         with redirect_stdout(out), redirect_stderr(err):
             ChromeBackend(bridge).install("Default")
         self.assertEqual(bridge.args, ("Default", False))
+        self.assertIs(bridge.stdout, out)
         self.assertEqual(out.getvalue(), "")
         self.assertIn("installer guidance", err.getvalue())
 
@@ -974,6 +980,173 @@ class ServerTest(unittest.TestCase):
         self.assertEqual(url_mismatch(ADDED.replace("extra=private", "q=2"), expected, "allow_added_query"), "requested_query_changed")
         self.assertEqual(url_mismatch(ADDED.replace("q=1&q=1", "q=1"), expected, "allow_added_query"), "requested_query_changed")
         self.assertEqual(url_mismatch(ADDED.replace("#fragment", "#new"), expected, "allow_added_query"), "fragment_changed")
+
+
+class StdioConcurrencyTest(unittest.TestCase):
+    def setUp(self):
+        self.backends = {browser: Fake() for browser in ("safari", "chrome")}
+        self.server = Server(BrowserService(self.backends))
+        self.started, self.release = Event(), Event()
+
+    @staticmethod
+    def call(request_id, name, **args):
+        return {"jsonrpc": "2.0", "id": request_id, "method": "tools/call",
+                "params": {"name": name, "arguments": args}}
+
+    def read(self, request_id, browser):
+        return self.call(request_id, "read_page", browser=browser, url=URL, selector=f"#read-{request_id}")
+
+    def block_read(self, browser, request_id):
+        backend = self.backends[browser]
+        original = backend.request
+
+        def request(operation, payload, timeout):
+            if operation == "read" and payload.get("selector") == f"#read-{request_id}":
+                self.started.set()
+                if not self.release.wait(3):
+                    raise AssertionError("Test did not release blocked read")
+            return original(operation, payload, timeout)
+
+        backend.request = request
+
+    def start(self, *requests, destination=None):
+        eof = self.eof = Event()
+        replies = self.replies = Queue()
+        out = self.out = destination if destination is not None else io.StringIO()
+
+        class Source(io.BytesIO):
+            def readline(self, *args):
+                line = super().readline(*args)
+                if not line:
+                    eof.set()
+                return line
+
+        class Destination:
+            def write(self, text):
+                out.write(text)
+
+            def flush(self):
+                replies.put(json.loads(out.getvalue().splitlines()[-1]))
+
+        handshake = (
+            {"jsonrpc": "2.0", "id": 0, "method": "initialize", "params": {"protocolVersion": "2025-06-18"}},
+            {"jsonrpc": "2.0", "method": "notifications/initialized"},
+        )
+        source = Source(b"".join(json.dumps(request).encode() + b"\n" for request in (*handshake, *requests)))
+        self.thread = Thread(target=serve, args=(source, Destination(), self.server))
+        self.thread.start()
+        self.addCleanup(self.finish)
+        self.assertEqual(self.reply()["id"], 0)
+
+    def finish(self):
+        self.release.set()
+        self.thread.join(2)
+        self.assertFalse(self.thread.is_alive())
+
+    def reply(self):
+        return self.replies.get(timeout=1)
+
+    def test_different_browsers_run_in_parallel_with_chrome_only_recovery(self):
+        self.block_read("safari", 1)
+        scopes = []
+
+        @contextmanager
+        def recovery_scope():
+            scopes.append("enter")
+            yield
+            scopes.append("exit")
+
+        self.backends["chrome"].recovery_scope = recovery_scope
+        self.start(self.read(1, "safari"), self.read(2, "chrome"))
+        self.assertTrue(self.started.wait(1))
+        reply = self.reply()
+        self.assertEqual((reply["id"], reply["result"]["structuredContent"]["status"]), (2, "ok"))
+        self.assertEqual(scopes, ["enter", "exit"])
+        self.release.set()
+        self.assertEqual(self.reply()["id"], 1)
+        self.assertEqual(scopes, ["enter", "exit"])
+
+    def test_same_browser_runs_in_arrival_order(self):
+        self.block_read("safari", 1)
+        self.start(self.read(1, "safari"), self.read(2, "safari"), self.read(3, "safari"), self.read(4, "chrome"))
+        self.assertTrue(self.started.wait(1))
+        self.assertEqual(self.reply()["id"], 4)
+        self.assertEqual([op for op, _, _ in self.backends["safari"].calls], ["status", "find"])
+        self.release.set()
+        self.assertEqual([self.reply()["id"] for _ in range(3)], [1, 2, 3])
+        self.assertEqual([args["selector"] for op, args, _ in self.backends["safari"].calls if op == "read"],
+                         ["#read-1", "#read-2", "#read-3"])
+
+    def test_concurrent_responses_are_whole_json_lines(self):
+        gate = Barrier(2, timeout=1)
+        for backend in self.backends.values():
+            original = backend.request
+
+            def request(operation, payload, timeout, original=original):
+                if operation == "read":
+                    gate.wait()
+                return original(operation, payload, timeout)
+
+            backend.request = request
+
+        class YieldingOutput(io.StringIO):
+            def write(self, text):
+                halfway = len(text) // 2
+                super().write(text[:halfway])
+                time.sleep(0)
+                super().write(text[halfway:])
+
+        self.start(*(self.read(i, "chrome" if i % 2 else "safari") for i in range(1, 21)),
+                   destination=YieldingOutput())
+        self.finish()
+        replies = [json.loads(line) for line in self.out.getvalue().splitlines()]
+        self.assertEqual(sorted(reply["id"] for reply in replies), list(range(21)))
+        self.assertTrue(all("result" in reply for reply in replies), replies)
+
+    def test_eof_waits_for_in_flight_work_and_ping_stays_inline(self):
+        self.block_read("safari", 1)
+        self.start(self.read(1, "safari"), {"jsonrpc": "2.0", "id": 2, "method": "ping"})
+        self.assertTrue(self.started.wait(1))
+        self.assertEqual(self.reply()["id"], 2)
+        self.assertTrue(self.eof.wait(1))
+        self.thread.join(0.05)
+        self.assertTrue(self.thread.is_alive())
+        self.release.set()
+        self.assertEqual(self.reply()["id"], 1)
+
+    def test_cleanup_queues_in_the_lane_of_its_token(self):
+        safari = self.backends["safari"]
+        safari.created()
+        # Seed a token in this connection without changing the stdio handshake.
+        opened = self.server.operations.tabs({"action": "open_background", "browser": "safari", "url": URL},
+                                             (self.server.connection_scope, None))
+        self.block_read("safari", 1)
+        self.start(self.read(1, "safari"), self.call(2, "cleanup_tab", cleanup_token=opened["cleanup_token"]),
+                   self.call(3, "cleanup_tab", cleanup_token="x" * 32), self.read(4, "chrome"))
+        self.assertTrue(self.started.wait(1))
+        replies = {reply["id"]: reply for reply in (self.reply(), self.reply())}
+        self.assertEqual(replies.keys(), {3, 4})
+        self.assertEqual(replies[3]["result"]["structuredContent"]["status"], "cleanup_unavailable")
+        self.assertNotIn("close", [op for op, _, _ in safari.calls])
+        self.release.set()
+        self.assertEqual(self.reply()["id"], 1)
+        closed = self.reply()
+        self.assertEqual((closed["id"], closed["result"]["structuredContent"]["status"]), (2, "closed"))
+        self.assertEqual(safari.calls[-1][0], "close")
+
+    def test_worker_errors_are_returned_and_do_not_stop_the_lane(self):
+        original = self.backends["chrome"].request
+
+        def request(operation, payload, timeout):
+            if operation == "read" and payload.get("selector") == "#read-1":
+                raise RuntimeError("Unexpected backend failure")
+            return original(operation, payload, timeout)
+
+        self.backends["chrome"].request = request
+        self.start(self.read(1, "chrome"), self.call(2, "read_page", browser="chrome", url=URL, max_chars=0),
+                   self.read(3, "chrome"))
+        self.assertEqual([(r["id"], r["error"]["code"]) for r in (self.reply(), self.reply())], [(1, -32603), (2, -32602)])
+        self.assertEqual(self.reply()["id"], 3)
 
 
 if __name__ == "__main__":

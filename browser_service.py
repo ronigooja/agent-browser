@@ -1,6 +1,7 @@
 """Tool routing, target authorization, and bounded reads over browser backends."""
 
 from dataclasses import dataclass
+from threading import Lock
 import secrets
 import time
 
@@ -157,29 +158,34 @@ class Capabilities:
     def __init__(self, clock, ttl, limit):
         self.clock, self.ttl, self.limit = clock, ttl, limit
         self.entries = {}
+        self.lock = Lock()
 
-    def prune(self):
+    def _prune(self):
         now = self.clock()
         self.entries = {token: item for token, item in self.entries.items() if item[1] > now}
 
     def issue(self, scope, value):
-        self.prune()
-        if len(self.entries) >= self.limit:
-            return None
-        token = secrets.token_urlsafe(24)
-        self.entries[token] = (scope, self.clock() + self.ttl, value)
-        return token
+        with self.lock:
+            self._prune()
+            if len(self.entries) >= self.limit:
+                return None
+            token = secrets.token_urlsafe(24)
+            self.entries[token] = (scope, self.clock() + self.ttl, value)
+            return token
 
     def get(self, token, scope):
-        self.prune()
-        entry = self.entries.get(token)
-        return entry[2] if entry and entry[0] == scope else None
+        with self.lock:
+            self._prune()
+            entry = self.entries.get(token)
+            return entry[2] if entry and entry[0] == scope else None
 
     def discard(self, token):
-        self.entries.pop(token, None)
+        with self.lock:
+            self.entries.pop(token, None)
 
     def revoke_scope(self, scope):
-        self.entries = {token: item for token, item in self.entries.items() if item[0] != scope}
+        with self.lock:
+            self.entries = {token: item for token, item in self.entries.items() if item[0] != scope}
 
 
 @dataclass(frozen=True)
@@ -302,14 +308,17 @@ class BrowserService:
             return None, blocker("safari", reply)
         return None, result("safari_window_unconfirmed", "safari", "Safari may have opened the requested page, but the exact Personal tab or focus handback could not be verified. Inspect Safari; do not automatically retry or open another tab.")
 
-    def cleanup(self, args, scope):
+    def cleanup_entry(self, args, scope):
         if not isinstance(args, dict) or set(args) != {"cleanup_token"} or not token_valid(args["cleanup_token"]):
             raise ValueError("Provide the cleanup_token returned by read_page.")
-        token = args["cleanup_token"]
-        entry = self.owned.get(token, scope)
-        if entry is None:
+        return self.owned.get(args["cleanup_token"], scope)
+
+    def cleanup(self, args, scope, *, lane=None):
+        entry = self.cleanup_entry(args, scope)
+        # Recheck authorization at execution time, and never close from a different lane.
+        if entry is None or (lane is not None and entry.browser != lane):
             return result("cleanup_unavailable", message="The token is unknown, expired, or from another session. Leave the tab open.")
-        self.owned.discard(token)
+        self.owned.discard(args["cleanup_token"])
         reply = self.request(entry.browser, "close", {"ref": entry.ref, "ownership": entry.marker})
         messages = {
             "closed": None,

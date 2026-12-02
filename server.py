@@ -1,8 +1,10 @@
 """Standalone local stdio MCP server for Agent Browser (Python 3.9+)."""
 
-from contextlib import nullcontext
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack, nullcontext
 import json
 import sys
+from threading import Lock
 
 from browser_backends import default_backends
 from browser_operations import BrowserOperations, PAGE_FIELDS, TAB_ACTIONS
@@ -122,6 +124,28 @@ class Server:
         self.connection_scope = object()
 
     def dispatch(self, request):
+        return self._dispatch(request)
+
+    def _call_scope(self, params):
+        meta = params.get("_meta")
+        owner = meta.get("ai.opencode/sessionID") if isinstance(meta, dict) else None
+        if owner is not None and (not isinstance(owner, str) or not 0 < len(owner) <= 256):
+            raise ValueError("Invalid OpenCode session ID")
+        return self.connection_scope, owner
+
+    def _call_lane(self, params):
+        args = params.get("arguments")
+        if params.get("name") == "cleanup_tab":
+            try:
+                entry = self.service.cleanup_entry(args, self._call_scope(params))
+            except ValueError:
+                return "unknown"
+            browser = entry.browser if entry is not None else None
+        else:
+            browser = args.get("browser") if isinstance(args, dict) else None
+        return browser if browser in BROWSERS else "unknown"
+
+    def _dispatch(self, request, *, lane=None):
         if not isinstance(request, dict) or request.get("jsonrpc") != "2.0" or not isinstance(request.get("method"), str):
             return error(None, -32600, "Invalid Request")
         method, params = request["method"], request.get("params", {})
@@ -149,20 +173,17 @@ class Server:
             value = {"tools": TOOLS}
         elif method == "tools/call":
             name, args = params.get("name"), params.get("arguments", {})
-            meta = params.get("_meta")
-            owner = meta.get("ai.opencode/sessionID") if isinstance(meta, dict) else None
-            if owner is not None and (not isinstance(owner, str) or not 0 < len(owner) <= 256):
-                return error(request_id, -32602, "Invalid OpenCode session ID")
-            scope = (self.connection_scope, owner)
             image = None
-            chrome = self.service.backends.get("chrome")
-            recovery_scope = getattr(chrome, "recovery_scope", nullcontext)
             try:
+                scope = self._call_scope(params)
+                lane = self._call_lane(params) if lane is None else lane
+                chrome = self.service.backends.get("chrome") if lane == "chrome" else None
+                recovery_scope = getattr(chrome, "recovery_scope", nullcontext)
                 with recovery_scope():
                     if name == "read_page":
                         page = self.service.read(args, scope)
                     elif name == "cleanup_tab":
-                        page = self.service.cleanup(args, scope)
+                        page = self.service.cleanup(args, scope, lane=lane)
                     elif name == "setup_extension":
                         page = self.setup.call(args, scope)
                     elif name == "browser_tabs":
@@ -188,20 +209,49 @@ class Server:
 
 
 def serve(source, destination, server):
-    while line := source.readline(MESSAGE_LIMIT + 1):
-        if len(line) > MESSAGE_LIMIT:
-            while line and not line.endswith(b"\n"):
-                line = source.readline(MESSAGE_LIMIT + 1)
-            response = error(None, -32700, "Request exceeds the stdio message limit")
-        else:
-            try:
-                request = json.loads(line)
-            except (ValueError, RecursionError):
-                response = error(None, -32700, "Parse error")
+    write_lock = Lock()
+
+    def encode(response):
+        return json.dumps(response, ensure_ascii=True, separators=(",", ":"))
+
+    def write(line):
+        with write_lock:
+            print(line, file=destination, flush=True)
+
+    def run_call(request, lane):
+        try:
+            line = encode(server._dispatch(request, lane=lane))
+        except ValueError as exc:
+            line = encode(error(request["id"], -32602, str(exc)))
+        except Exception:
+            line = encode(error(request["id"], -32603, "Internal error"))
+        write(line)
+
+    lanes = {}
+    # Each single-worker executor processes requests in submission order and drains on exit.
+    with ExitStack() as workers:
+        while line := source.readline(MESSAGE_LIMIT + 1):
+            if len(line) > MESSAGE_LIMIT:
+                while line and not line.endswith(b"\n"):
+                    line = source.readline(MESSAGE_LIMIT + 1)
+                response = error(None, -32700, "Request exceeds the stdio message limit")
             else:
-                response = server.dispatch(request)
-        if response is not None:
-            print(json.dumps(response, ensure_ascii=True, separators=(",", ":")), file=destination, flush=True)
+                try:
+                    request = json.loads(line)
+                except (ValueError, RecursionError):
+                    response = error(None, -32700, "Parse error")
+                else:
+                    if (server.ready and isinstance(request, dict) and request.get("jsonrpc") == "2.0"
+                            and request.get("method") == "tools/call" and type(request.get("id")) in (int, str)
+                            and isinstance(request.get("params", {}), dict)):
+                        lane = server._call_lane(request.get("params", {}))
+                        if lane not in lanes:
+                            lanes[lane] = workers.enter_context(ThreadPoolExecutor(1, thread_name_prefix=lane))
+                        lanes[lane].submit(run_call, request, lane)
+                        continue
+                    response = server.dispatch(request)
+            if response is not None:
+                write(encode(response))
 
 
 if __name__ == "__main__":

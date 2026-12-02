@@ -89,7 +89,6 @@ class Setup:
             return result("setup_error", browser, "Setup could not finish. Check the connection before making any further changes.", next_action="check")
 
     def uninstall(self, browser):
-        import os
         import browser_removal
         steps = {}
         if browser == "chrome":
@@ -97,7 +96,6 @@ class Setup:
             steps["extension"] = reply.get("status")
         else:
             steps["extension"] = "safari_extension_is_removed_with_its_app"
-            os.environ.setdefault("AGENT_BROWSER_SAFARI_TEAM_ID", "VJW97R9ZWQ")
         if browser == "chrome":
             veto = "Chrome still records Agent Browser in a profile; check removal before cleanup"
             deadline = self.clock() + 20
@@ -116,7 +114,7 @@ class Setup:
                        if status == "uninstalled" else
                        "Removal was attempted, but cleanup did not fully complete; check removal before proceeding.")
         else:
-            cleaned = browser_removal.cleanup(browser)
+            cleaned = browser_removal.cleanup(browser, safari_team_default="VJW97R9ZWQ")
             status = "uninstall_attempted"
             message = "Removal was dispatched. A disconnect alone is not proof of removal; run check to confirm."
         return result(status, browser, message,

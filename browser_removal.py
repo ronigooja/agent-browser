@@ -152,12 +152,12 @@ def _validate_safari(app, home, team):
                        check=True, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, timeout=30)
 
 
-def _cleanup_safari(result, home):
+def _cleanup_safari(result, home, team_default):
     if "AGENT_BROWSER_SAFARI_BINARY" in os.environ:
         result["errors"].append("Safari app retained: custom binary override is configured")
         return result
     app = home / "Applications/AgentBrowserSafari.app"
-    team = os.environ.get("AGENT_BROWSER_SAFARI_TEAM_ID", "")
+    team = os.environ.get("AGENT_BROWSER_SAFARI_TEAM_ID", team_default)
     try:
         try:
             _check_path(app, home)
@@ -177,7 +177,7 @@ def _cleanup_safari(result, home):
     return result
 
 
-def cleanup(browser):
+def cleanup(browser, *, safari_team_default=""):
     """Return moved paths and errors from automatic cleanup.
 
     A partial result means only the listed paths were moved. Trash paths are
@@ -185,7 +185,7 @@ def cleanup(browser):
     """
     result = {"browser": browser, "moved": [], "errors": []}
     if browser == "safari":
-        return _cleanup_safari(result, Path.home())
+        return _cleanup_safari(result, Path.home(), safari_team_default)
     if browser != "chrome":
         result["errors"].append("Unsupported browser")
         return result

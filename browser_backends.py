@@ -1,7 +1,6 @@
 """In-process transport adapters for the packaged browser extensions."""
 
 import importlib.util
-from contextlib import redirect_stdout
 from pathlib import Path
 import sys
 
@@ -44,9 +43,8 @@ class ChromeBackend(ExtensionBackend):
         return self.bridge.discover_profiles() or {"Default": "Default"}
 
     def install(self, profile):
-        # The native host installer may print CLI guidance. Stdio is reserved for MCP.
-        with redirect_stdout(sys.stderr):
-            self.bridge.install(profile, open_settings=False)
+        # Keep installer guidance off MCP stdout without redirecting other threads.
+        self.bridge.install(profile, open_settings=False, output=sys.stderr)
 
     def loading_instructions(self):
         return self.bridge.loading_instructions()

@@ -796,7 +796,7 @@ def native_launcher(python, bridge):
     return f'#!/bin/sh\nexec {shlex.quote(str(python))} -I {shlex.quote(str(bridge))} host "${{1-}}"\n'.encode()
 
 
-def install(selected=None, *, open_settings=False, timeout=None):
+def install(selected=None, *, open_settings=False, timeout=None, output=None):
     """Stage bundled files without touching Chrome preferences; caller must obtain consent.
 
     Raises ValueError for profile selection and OSError for staging. Chrome is never launched.
@@ -820,10 +820,10 @@ def install(selected=None, *, open_settings=False, timeout=None):
                 "path": str(launcher), "type": "stdio", "allowed_origins": [extension_origin(extension)]}
     atomic_write(destination, (json.dumps(manifest, indent=2) + "\n").encode(), 0o644)
 
-    print(f"Finish setup in Chrome profile {label}.")
-    print("Go to chrome://extensions/ in that profile.")
-    print(loading_instructions(), flush=True)
-    print("Setup is pending until Chrome loads and connects the extension. Check its status using the setup service.")
+    print(f"Finish setup in Chrome profile {label}.", file=output)
+    print("Go to chrome://extensions/ in that profile.", file=output)
+    print(loading_instructions(), file=output, flush=True)
+    print("Setup is pending until Chrome loads and connects the extension. Check its status using the setup service.", file=output)
 
 def main():
     try:
