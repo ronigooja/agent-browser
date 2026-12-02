@@ -4,7 +4,7 @@ from dataclasses import dataclass
 
 from browser_capture import CaptureError, collect, crop_png, image_content
 from browser_policy import BROWSERS, clipped, result, token_valid, url_key, url_mismatch
-from browser_service import (PAGE_MESSAGES, REQUEST_TIMEOUT, Capabilities, Owned, Tab,
+from browser_service import (PAGE_MESSAGES, REQUEST_TIMEOUT, UNCONFIRMED_OPEN_ADVICE, Capabilities, Owned, Tab,
                              blocker, safari_observed_address)
 
 
@@ -215,7 +215,23 @@ class BrowserOperations:
                 if failure:
                     return failure
             else:
+                pre_open_tabs = None
+                if browser == "chrome":
+                    # A missing baseline must not prevent the requested open or be treated as an empty list.
+                    try:
+                        tabs, failure = self.service.find(browser, url)
+                        if not failure:
+                            pre_open_tabs = tabs
+                    except ValueError:
+                        pass
                 reply = request(browser, "front_open", {"url": url})
+                if browser == "chrome" and reply["status"] == "open_unconfirmed":
+                    inferred = self.service.reconcile_chrome_open(url, pre_open_tabs)
+                    if inferred is None:
+                        failure = self.failed_reply(browser, reply, write=True)
+                        failure["message"] += " " + UNCONFIRMED_OPEN_ADVICE
+                        return failure
+                    reply = inferred
                 if browser == "safari" and reply["status"] == "no_regular_window":
                     # Never ask the user to open a window: reuse the verified Personal zero-window open, which
                     # hands focus back, then make the one explicitly approved activation of that sole tab.
@@ -242,7 +258,7 @@ class BrowserOperations:
             if type(created) is not bool:
                 return self.fail(browser, "action_unconfirmed")
             fields = {"tab_disposition": "created" if created else "reused", **tab.candidate()}
-            inferred = browser == "chrome" and action == "open_background" and reply.get("inferred_open") is True
+            inferred = browser == "chrome" and reply.get("inferred_open") is True
             marker = reply.get("ownership")
             if created and action == "open_background" and not inferred and isinstance(marker, str) and 0 < len(marker) <= 4096:
                 token = self.service.owned.issue(scope, Owned(browser, url, tab.ref, marker, reply.get("redirect_tracking") is True))
@@ -257,7 +273,9 @@ class BrowserOperations:
                 fields["cleanup_note"] = (reply["message"] if inferred else
                                           "The tab cannot be safely identified for automated cleanup; leave it open.")
             message = ("An existing tab matched and was not activated. Confirm it before requesting activation."
-                       if not created and action == "open_foreground" else None)
+                        if not created and action == "open_foreground" else None)
+            if inferred and action == "open_foreground":
+                message = reply["message"]
             return result("ok", browser, message, **fields)
         token = args["tab_ref"]
         target = self.targets.get(token, scope)

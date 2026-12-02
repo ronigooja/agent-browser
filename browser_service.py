@@ -38,6 +38,7 @@ BLOCKERS = {
 }
 INFERRED_OPEN_NOTE = ("The open request was not replayed. Tab creation was inferred from an exact-URL match after "
                       "the browser could not confirm the open. No cleanup token is available; cleanup is not automatic.")
+UNCONFIRMED_OPEN_ADVICE = "A tab may have been created. Use browser_tabs with action list instead of retrying."
 SAFARI_RESTORE_BLOCKERS = frozenset(("extension_required", "extension_pending", "extension_disconnected",
                                    "extension_ambiguous", "permission_required", "profile_required",
                                    "binding_unavailable", "private_access_enabled_or_unverified", "busy",
@@ -295,12 +296,20 @@ class BrowserService:
             return {"status": "browser_error"}, None
         if browser != "chrome" or reply["status"] != "open_unconfirmed":
             return reply, None
+        inferred = self.reconcile_chrome_open(url, pre_open_tabs)
+        if inferred is not None:
+            return inferred, None
+        failure = blocker(browser, reply)
+        failure["message"] += " " + UNCONFIRMED_OPEN_ADVICE
+        return None, failure
+
+    def reconcile_chrome_open(self, url, pre_open_tabs):
         # Never replay the open. A single read-only find can infer creation, not ownership.
         try:
-            tabs, failure = self.find(browser, url, reconcile_open=True)
+            tabs, failure = self.find("chrome", url, reconcile_open=True)
         except ValueError:
-            tabs, failure = [], True
-        if not failure:
+            return None
+        if not failure and pre_open_tabs is not None:
             old_refs = {tab.ref for tab in pre_open_tabs}
             expected = url_key(url)
             matches = [tab for tab in tabs if not tab.private and tab.ref not in old_refs
@@ -308,10 +317,8 @@ class BrowserService:
             if len(matches) == 1:
                 tab = matches[0]
                 return {"status": "ok", "created": True, "inferred_open": True, "message": INFERRED_OPEN_NOTE,
-                        "tab": {"ref": tab.ref, "url": tab.url, "title": tab.title}}, None
-        failure = blocker(browser, reply)
-        failure["message"] += " A tab may have been created. Use browser_tabs with action list instead of retrying."
-        return None, failure
+                        "tab": {"ref": tab.ref, "url": tab.url, "title": tab.title}}
+        return None
 
     def restore_safari_personal(self, url):
         """Open the target once; trust only a verified Personal open and handback."""

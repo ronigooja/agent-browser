@@ -2,7 +2,7 @@ import unittest
 from unittest.mock import patch
 
 from browser_operations import BrowserOperations
-from browser_service import BrowserService
+from browser_service import INFERRED_OPEN_NOTE, REQUEST_TIMEOUT, UNCONFIRMED_OPEN_ADVICE, BrowserService
 
 
 URL = "https://example.com/list"
@@ -20,6 +20,13 @@ class Backend:
         self.calls.append((operation, payload))
         reply = self.replies[operation]
         return reply.pop(0) if isinstance(reply, list) else reply
+
+
+class ReconcileBackend(Backend):
+    def find_after_unconfirmed_open(self, payload, timeout):
+        self.calls.append(("reconcile_find", payload))
+        self.reconcile_timeout = timeout
+        return self.replies["reconcile_find"]
 
 
 class BrowserOperationTest(unittest.TestCase):
@@ -106,11 +113,52 @@ class BrowserOperationTest(unittest.TestCase):
                     self.assertIn("instead of retrying", output["message"])
                     self.assertNotIn("tab_ref", output)
 
-    def test_unconfirmed_foreground_and_safari_opens_are_not_reconciled(self):
-        self.backend.replies["front_open"] = {"status": "open_unconfirmed"}
-        self.assertEqual(self.tabs("open_foreground", url=URL)["status"], "action_unconfirmed")
-        self.assertEqual([op for op, _ in self.backend.calls], ["status", "front_open"])
+    def test_chrome_unconfirmed_foreground_open_uses_one_bounded_find_without_replay(self):
+        other = dict(TAB, ref="other:tab")
+        wrong = dict(TAB, ref="wrong:tab", url=URL + "?extra=1")
+        private = dict(TAB, ref="private:tab", private=True)
+        empty = {"status": "ok", "tabs": []}
+        for name, before, after in (
+            ("one new", empty, {"status": "ok", "tabs": [TAB, wrong, private]}),
+            ("one new alongside known", {"status": "ok", "tabs": [other]}, {"status": "ok", "tabs": [other, TAB]}),
+            ("zero new", empty, {"status": "ok", "tabs": [wrong, private]}),
+            ("two new", empty, {"status": "ok", "tabs": [TAB, other]}),
+            ("known only", {"status": "ok", "tabs": [TAB]}, {"status": "ok", "tabs": [TAB]}),
+            ("post-open find failure", empty, {"status": "timeout"}),
+            ("post-open malformed snapshot", empty, {"status": "ok", "tabs": [TAB, TAB]}),
+            ("pre-open find failure", {"status": "timeout"}, {"status": "ok", "tabs": [TAB]}),
+            ("pre-open truncated snapshot", dict(empty, truncated=True), {"status": "ok", "tabs": [TAB]}),
+        ):
+            with self.subTest(name=name):
+                backend = ReconcileBackend()
+                self.service.backends["chrome"] = backend
+                backend.replies.update(find=before, front_open={"status": "open_unconfirmed"}, reconcile_find=after)
+                output = self.tabs("open_foreground", url=URL)
+                self.assertEqual(backend.calls, [("status", {}), ("find", {"url": URL}),
+                                                 ("front_open", {"url": URL}), ("reconcile_find", {"url": URL})])
+                self.assertEqual(backend.reconcile_timeout, REQUEST_TIMEOUT)
+                self.assertNotIn("cleanup_token", output)
+                self.assertNotIn("candidate_token", output)
+                if name.startswith("one new"):
+                    self.assertEqual((output["status"], output["tab_disposition"], output["url"], output["title"]),
+                                     ("ok", "created", URL, TAB["title"]))
+                    self.assertEqual(output["message"], INFERRED_OPEN_NOTE)
+                    self.assertEqual(self.page("info", output["tab_ref"])["status"], "ok")
+                    self.assertEqual(backend.calls[-1][1]["ref"], TAB["ref"])
+                else:
+                    self.assertEqual(output["status"], "action_unconfirmed")
+                    self.assertTrue(output["message"].endswith(UNCONFIRMED_OPEN_ADVICE))
+                    self.assertNotIn("tab_ref", output)
 
+    def test_safari_unconfirmed_opens_are_not_reconciled(self):
+        self.other.replies["front_open"] = {"status": "open_unconfirmed"}
+        args = dict(browser="safari", action="open_foreground", url=URL)
+        self.assertEqual(self.ops.tabs(args, self.scope), {
+            "status": "action_unconfirmed", "browser": "safari",
+            "message": "The browser could not confirm the action. Inspect the intended tab before retrying.",
+        })
+        self.assertEqual([op for op, _ in self.other.calls], ["status", "front_open"])
+        self.other.calls.clear()
         self.other.replies.update({"find": {"status": "ok", "tabs": []}, "open": {"status": "open_unconfirmed"},
                                    "window_snapshot": {"status": "ok", "can_create_window": False,
                                                        "windows": [{"ref": "window", "focused": True, "ready": True}]}})
