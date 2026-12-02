@@ -623,6 +623,18 @@ class ServerTest(unittest.TestCase):
         self.assertEqual(output["status"], "passive_challenge")
         self.assertLessEqual(self.clock.now - start, 21)
 
+    def test_safari_passive_challenge_survives_timed_out_rechecks(self):
+        self.safari.pages = ([{"status": "passive_challenge"}] * 3 +
+                             [{"status": "timeout"}] * 30)
+        start = self.clock.now
+        self.assertEqual(self.read("safari")["status"], "passive_challenge")
+        self.assertEqual(self.clock.now - start, 20)
+
+        self.safari.pages = [{"status": "timeout"}]
+        start = self.clock.now
+        self.assertEqual(self.read("safari")["status"], "timeout")
+        self.assertEqual(self.clock.now, start)
+
     def test_output_is_bounded_and_filters_links(self):
         self.chrome.pages = [{"status": "ok", "text": "😀" * 20000, "title": "a" * 501, "final_url": URL,
                               "private": "ignored", "links": [{"text": "bad", "url": "javascript:hello()"}] +

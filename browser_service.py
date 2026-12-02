@@ -537,6 +537,10 @@ class BrowserService:
             elif status == "page_loading" or (status == "no_content" and created) or (
                     status == "content_not_ready" and "wait_for_selector" in args):
                 deadline, interval = content_deadline, 0.25
+            elif (browser == "safari" and status == "timeout"
+                    and passive_deadline is not None and deadline == passive_deadline):
+                # A timed-out recheck does not invalidate the last verified challenge.
+                status, interval = "passive_challenge", 1
             elif status in PAGE_MESSAGES:
                 return result(status, browser, PAGE_MESSAGES[status],
                               **({"final_url": sanitized_url(observed), "redirected": True} if verified_redirect else {}))
