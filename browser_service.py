@@ -175,7 +175,7 @@ class Capabilities:
             self._prune()
             if len(self.entries) >= self.limit:
                 return None
-            token = secrets.token_urlsafe(24)
+            token = secrets.token_urlsafe(9)
             self.entries[token] = (scope, self.clock() + self.ttl, value)
             return token
 

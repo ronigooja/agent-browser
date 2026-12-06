@@ -8,7 +8,7 @@ from urllib.parse import parse_qsl, urlsplit, urlunsplit
 BROWSERS = ("safari", "chrome")
 MODES = ("public_background", "existing_tab", "session_tab")
 POLICIES = ("exact", "allow_added_query")
-TOKEN_PATTERN = r"[A-Za-z0-9_-]{32}"
+TOKEN_PATTERN = r"[A-Za-z0-9_-]{12}"
 QUERY_RETRY = ("query_added", "query_serialization_changed")
 READ_TEXT_LIMIT = 12000
 

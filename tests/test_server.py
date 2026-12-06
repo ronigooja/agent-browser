@@ -180,7 +180,7 @@ class ServerTest(unittest.TestCase):
                 self.assertEqual(answer["mismatch_reason"], "candidate_unavailable")
                 self.assertIn("unknown, expired", answer["message"])
         self.clock.now += 301
-        for candidate in (token, "a" * 32):
+        for candidate in (token, "a" * 12):
             answer = self.read(browser="safari", mode="session_tab", candidate_token=candidate)
             self.assertEqual(answer["mismatch_reason"], "candidate_unavailable")
             self.assertIn("unknown, expired", answer["message"])
@@ -1310,7 +1310,7 @@ class StdioConcurrencyTest(unittest.TestCase):
                                              (self.server.connection_scope, None))
         self.block_read("safari", 1)
         self.start(self.read(1, "safari"), self.call(2, "cleanup_tab", cleanup_token=opened["cleanup_token"]),
-                   self.call(3, "cleanup_tab", cleanup_token="x" * 32), self.read(4, "chrome"))
+                   self.call(3, "cleanup_tab", cleanup_token="x" * 12), self.read(4, "chrome"))
         self.assertTrue(self.started.wait(1))
         replies = {reply["id"]: reply for reply in (self.reply(), self.reply())}
         self.assertEqual(replies.keys(), {3, 4})

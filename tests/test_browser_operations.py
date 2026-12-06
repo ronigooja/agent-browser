@@ -205,7 +205,7 @@ class BrowserOperationTest(unittest.TestCase):
         self.assertEqual([name for name, _ in self.other.calls if name == "tab"], ["tab"])
 
     def test_target_changed_names_the_python_side_cause(self):
-        stranger = "a" * 32
+        stranger = "a" * 12
         self.assertEqual(self.page("snapshot", stranger)["reason"], "tab_ref_not_held")
         self.assertEqual(self.tabs("activate", tab_ref=stranger)["reason"], "tab_ref_not_held")
         ref = self.target()
