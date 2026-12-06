@@ -26,6 +26,8 @@ class BackgroundTest(unittest.TestCase):
         home = self.enterContext(tempfile.TemporaryDirectory(dir="/tmp"))
         self.env = dict(os.environ, HOME=home, PYTHONNOUSERSITE="1")
         self.runtime = self.enterContext(patch.object(Path, "home", return_value=Path(home)))
+        # INSTALL is fixed at import time; without this the tests read the machine's real installation.
+        self.enterContext(patch.object(bridge, "INSTALL", Path(home) / "Library/Application Support/agent-browser/chrome-background"))
         self.addCleanup(self.clean_runtime)
         self.enterContext(patch.object(bridge, "RECONNECT_WAIT", 0))
 
@@ -447,7 +449,7 @@ class BackgroundTest(unittest.TestCase):
     def test_wake_requires_unambiguous_enabled_regular_profile_and_current_registration(self):
         profile, prefs, settings, entry = self.stage_wake_setup()
         self.assertEqual(bridge.wake_profile(), profile.name)
-        for name in ("popup.html", "popup.css", "popup.js"):
+        for name in ("popup.html", "popup.css", "popup.js", "icon-16.png", "icon-128.png"):
             with self.subTest(file=name):
                 target = bridge.INSTALL / "extension" / name
                 original = target.read_bytes()

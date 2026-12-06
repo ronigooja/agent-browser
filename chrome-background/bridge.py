@@ -27,6 +27,7 @@ CHROME = Path.home() / "Library/Application Support/Google/Chrome"
 INSTALL = Path.home() / "Library/Application Support/agent-browser/chrome-background"
 LIMIT = 65536
 PROTOCOL = 5
+ICONS = tuple(f"icon-{size}.png" for size in (16, 32, 48, 128))
 OPERATIONS = {"status", "find", "window_snapshot", "open", "read", "close", "list", "page", "tab", "front_open", "capture", "capture_chunk", "uninstall"}
 WAKE_WAIT = 2
 WAKE_POLL = 0.05
@@ -522,7 +523,7 @@ def wake_profile():
     local_state = CHROME / "Local State"
     files = (local_state, manifest, host, launcher, extension / "manifest.json",
              extension / "background.js", extension / "read-page.js", extension / "popup.html",
-             extension / "popup.css", extension / "popup.js")
+             extension / "popup.css", extension / "popup.js", *(extension / name for name in ICONS))
     if (any(path.is_symlink() for path in (CHROME, manifest.parent, INSTALL.parent, INSTALL, extension, *files))
             or not all(path.is_file() for path in files)):
         return None
@@ -537,6 +538,7 @@ def wake_profile():
                           ("popup.html", source / "extension/popup.html"),
                           ("popup.css", source / "extension/popup.css"),
                           ("popup.js", source / "extension/popup.js"),
+                          *((name, source / "extension" / name) for name in ICONS),
                           ("read-page.js", source.parent / "extension/shared/read-page.js")):
         if (extension / name).read_bytes() != bundled.read_bytes():
             return None
@@ -860,10 +862,10 @@ def install(selected=None, *, open_settings=False, timeout=None, output=None):
     source = Path(__file__).resolve().parent
     _, label = choose_profile(selected)
     extension = INSTALL / "extension"
-    files = {name: (source / "extension" / name).read_bytes() for name in ("manifest.json", "background.js", "popup.html", "popup.css", "popup.js")}
+    files = {name: (source / "extension" / name).read_bytes() for name in ("manifest.json", "background.js", "popup.html", "popup.css", "popup.js", *ICONS)}
     files["read-page.js"] = (source.parent / "extension/shared/read-page.js").read_bytes()
     extension.mkdir(parents=True, exist_ok=True)
-    for filename in ("read-page.js", "background.js", "popup.html", "popup.css", "popup.js", "manifest.json"):
+    for filename in ("read-page.js", "background.js", "popup.html", "popup.css", "popup.js", *ICONS, "manifest.json"):
         atomic_write(extension / filename, files[filename], 0o644)
     atomic_write(INSTALL / "bridge.py", (source / "bridge.py").read_bytes(), 0o644)
     launcher = INSTALL / "native-host"

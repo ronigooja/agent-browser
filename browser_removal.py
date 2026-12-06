@@ -22,6 +22,7 @@ HOST = "com.agent_browser.background"
 SAFARI_HOST = "com.ronigooja.agentbrowser.safaribackground"
 SAFARI_EXTENSION = SAFARI_HOST + ".extension"
 SOURCE = Path(__file__).resolve().parent
+ICONS = tuple(f"icon-{size}.png" for size in (16, 32, 48, 128))
 
 
 def _check_path(path, home):
@@ -52,12 +53,13 @@ def _validate_install(path, home):
         "extension/popup.css": SOURCE / "chrome-background/extension/popup.css",
         "extension/popup.js": SOURCE / "chrome-background/extension/popup.js",
         "extension/read-page.js": SOURCE / "extension/shared/read-page.js",
+        **{f"extension/{name}": SOURCE / "chrome-background/extension" / name for name in ICONS},
     }
     if not path.is_dir() or {p.name for p in path.iterdir()} != {"bridge.py", "native-host", "extension"}:
         raise ValueError("Unexpected Chrome installation contents")
     extension = path / "extension"
     _check_path(extension, home)
-    if not extension.is_dir() or {p.name for p in extension.iterdir()} != {"manifest.json", "background.js", "read-page.js", "popup.html", "popup.css", "popup.js"}:
+    if not extension.is_dir() or {p.name for p in extension.iterdir()} != {"manifest.json", "background.js", "read-page.js", "popup.html", "popup.css", "popup.js", *ICONS}:
         raise ValueError("Unexpected Chrome extension contents")
     for name, source in expected.items():
         target = path / name

@@ -6,5 +6,6 @@
   "content_security_policy": "script-src 'self' 'unsafe-eval'; object-src 'none'",
   "permissions": ["nativeMessaging", "storage", "scripting", "webNavigation", "http://*/*", "https://*/*"],
   "background": {"scripts": ["read-page.js", "background.js"], "persistent": true},
-  "browser_action": {"default_title": "Agent Browser", "default_popup": "setup.html"}
+  "icons": {"16": "icon-16.png", "32": "icon-32.png", "48": "icon-48.png", "128": "icon-128.png"},
+  "browser_action": {"default_title": "Agent Browser", "default_popup": "setup.html", "default_icon": {"16": "icon-16.png", "32": "icon-32.png"}}
 }
