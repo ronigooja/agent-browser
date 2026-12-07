@@ -600,6 +600,25 @@ test("a matching guarded document can be read", async () => {
   assert.equal(browser.counters().scripts, 3);
 });
 
+test("regular and explicitly selected private refs can pin a document after its address changes", async () => {
+  for (const incognito of [false, true]) {
+    const browser = await harness({privateAccess: true, windows: [{id: existing.windowId, type: "normal",
+      incognito, focused: true, tabs: [{...existing, incognito}]}]});
+    if (incognito) assert.equal((await browser.call("find", {url})).tabs.length, 0);
+    const {tabs: [tab]} = await browser.call("find", {url, ...(incognito ? {include_private: true} : {})});
+    const destination = "https://another.test/final";
+    browser.setTabAddress(existing.id, destination);
+    browser.replaceDocument();
+    const changed = await browser.call("read", {ref: tab.ref, expected_url: url});
+    assert.equal(changed.status, "target_changed");
+    assert.equal(changed.final_url, destination);
+    assert.equal(browser.counters().scripts, 0);
+    const read = await browser.call("read", {ref: tab.ref, expected_url: destination});
+    assert.equal(read.status, "ok");
+    assert.equal(read.text, "fixture");
+  }
+});
+
 test("Personal opens the exact requested URL once and returns the pinned tab after native handback", async () => {
   const target = "https://requested.test/path?story=1#main";
   const b = await harness({personal: true, delayedWindowCreated: true});

@@ -12,7 +12,7 @@ from unittest.mock import patch
 
 from browser_backends import ChromeBackend, default_backends
 from browser_policy import sanitized_url, url_key, url_mismatch
-from browser_service import BrowserService, Tab, BLOCKERS, CONTENT_TIMEOUT
+from browser_service import BrowserService, Tab, BLOCKERS, CONTENT_TIMEOUT, MAX_ADDRESS_HOPS
 from server import MESSAGE_LIMIT, Server, serve
 
 
@@ -438,16 +438,21 @@ class ServerTest(unittest.TestCase):
                 self.assertEqual(self.chrome.calls[-1][0], "window_snapshot")
 
     def test_chrome_unverified_first_navigation_never_suggests_a_retry_policy(self):
+        self.chrome.created()
+        self.chrome.opened["redirect_tracking"] = True
         self.chrome.pages = [{"status": "target_changed", "final_url": ADDED, "read_guard": "initial_navigation_unverified"}]
         output = self.read()
         self.assertEqual(output["status"], "target_changed")
         self.assertEqual(output["read_guard"], "initial_navigation_unverified")
         self.assertNotIn("retry_url_policy", output)
         self.assertIn("will not help", output["message"])
+        self.chrome.tabs = []
         self.chrome.pages = [{"status": "target_changed", "final_url": ADDED, "read_guard": "frame_url_changed"}]
         self.assertEqual(self.read().get("retry_url_policy"), "allow_added_query")
 
     def test_chrome_read_mismatch_diagnostics_do_not_expose_query_or_fragment(self):
+        self.chrome.created()
+        self.chrome.opened["redirect_tracking"] = True
         self.chrome.pages = [{"status": "target_changed", "final_url": "https://example.com/page?q=secret#private",
                               "read_guard": "frame_url_changed"}]
         output = self.read()
@@ -1134,18 +1139,80 @@ class ServerTest(unittest.TestCase):
                 payload = {"ref": tab()["ref"], "expected_url": URL}
                 self.assertEqual([data for op, data, _ in self.safari.calls if op == "read"], [payload, payload])
 
-    def test_safari_does_not_follow_reused_or_private_tabs(self):
-        for private in (False, True):
-            with self.subTest(private=private):
-                self.safari.calls.clear()
-                self.safari.tabs = [dict(tab(), private=private)]
-                args = {"mode": "session_tab"} if private else {}
-                if private:
-                    args["candidate_token"] = self.read("safari", **args)["candidate"]["candidate_token"]
-                self.safari.pages = [{"status": "target_changed", "final_url": "https://other.test/"}]
-                output = self.read("safari", **args)
+    def test_browsers_follow_address_changes_on_reused_or_confirmed_tabs(self):
+        for browser, private, mode in (
+                ("safari", False, "public_background"), ("safari", True, "session_tab"),
+                ("chrome", False, "public_background"), ("chrome", False, "existing_tab"),
+                ("chrome", False, "session_tab")):
+            with self.subTest(browser=browser, mode=mode, private=private):
+                backend = getattr(self, browser)
+                backend.tabs = [dict(tab(), private=private)]
+                args = {"mode": mode, "url_policy": "allow_added_query"}
+                if mode == "session_tab":
+                    args["candidate_token"] = self.read(browser, **args)["candidate"]["candidate_token"]
+                backend.calls.clear()
+                final = "https://other.test/destination?secret=1#private"
+                backend.pages = [{"status": "target_changed", "final_url": "about:blank"},
+                                 {"status": "target_changed", "document_url": ADDED},
+                                 {"status": "target_changed", "final_url": final},
+                                 {"status": "ok", "final_url": final, "text": "Destination"}]
+                output = self.read(browser, **args)
+                self.assertEqual((output["status"], output["final_url"], output["redirected"], output["text"]),
+                                 ("ok", sanitized_url(final), True, "Destination"))
+                self.assertNotIn("cleanup_token", output)
+                self.assertNotIn("tab_ref", output)
+                self.assertEqual([op for op, _, _ in backend.calls], ["status", "find"] + ["read"] * 4)
+                self.assertEqual([p for op, p, _ in backend.calls if op == "read"],
+                                 [{"ref": tab()["ref"], "expected_url": address} for address in (URL, URL, ADDED, final)])
+
+    def test_public_background_never_selects_private_tabs(self):
+        self.safari.created()
+        self.safari.opened["tab"]["ref"] = "new-regular-tab"
+        self.safari.tabs = [dict(tab(), private=True)]
+        output = self.read("safari")
+        self.assertEqual((output["status"], output["tab_disposition"]), ("ok", "created"))
+        self.assertEqual(calls_of(self.safari), [
+            ("status", {}), ("find", {"url": URL}), ("window_snapshot", {}),
+            ("open", {"url": URL, "window_ref": "regular-window"}),
+            ("read", {"ref": "new-regular-tab", "expected_url": URL}),
+        ])
+
+    def test_reused_tab_following_stops_at_the_hop_limit(self):
+        for browser in ("safari", "chrome"):
+            with self.subTest(browser=browser):
+                backend = getattr(self, browser)
+                backend.pages = [{"status": "target_changed", "final_url": f"https://other.test/{hop}"}
+                                 for hop in range(MAX_ADDRESS_HOPS + 1)]
+                output = self.read(browser)
                 self.assertEqual(output["status"], "target_changed")
-                self.assertEqual(len([1 for op, _, _ in self.safari.calls if op == "read"]), 1)
+                self.assertNotIn("text", output)
+                self.assertEqual(sum(op == "read" for op, _, _ in backend.calls), MAX_ADDRESS_HOPS + 1)
+
+    def test_reused_tabs_retry_a_known_navigation_race_before_the_new_address_is_available(self):
+        for browser, race in (("safari", {"reason": "navigation_during_pin"}),
+                              ("chrome", {"read_guard": "tab_state_changed", "navigation_events": ["onCommitted"]})):
+            with self.subTest(browser=browser):
+                backend = getattr(self, browser)
+                destination = "https://other.test/"
+                backend.pages = [{"status": "target_changed", **race},
+                                 {"status": "target_changed", "final_url": destination}]
+                output = self.read(browser)
+                self.assertEqual((output["status"], output["final_url"], output["redirected"]), ("ok", destination, True))
+                self.assertEqual([p["expected_url"] for op, p, _ in backend.calls if op == "read"], [URL, URL, destination])
+
+    def test_reused_tabs_reject_invalid_destinations_and_unpinned_content(self):
+        for browser in ("safari", "chrome"):
+            backend = getattr(self, browser)
+            for status, address in (("target_changed", "file:///private"), ("target_changed", "about:config"),
+                                    ("target_changed", "https://user:password@example.test/"),
+                                    ("ok", "https://other.test/")):
+                with self.subTest(browser=browser, status=status, address=address):
+                    backend.calls.clear()
+                    backend.pages = [{"status": status, "final_url": address, "text": "Not pinned"}]
+                    output = self.read(browser)
+                    self.assertEqual(output["status"], "target_changed")
+                    self.assertNotIn("text", output)
+                    self.assertEqual(sum(op == "read" for op, _, _ in backend.calls), 1)
 
     def test_safari_created_tab_retries_transient_blank(self):
         self.safari.created()

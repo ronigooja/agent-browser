@@ -112,14 +112,19 @@ function stateFor(connection) {
       for (const observe of captureObservers) observe(kind, windowId, tabId);
       const entry = refs.get(tabId);
       if (entry) {
+        if (kind === "window_changed") entry.windowChanged = true;
         delete entry.ownership;
         entry.adoption++;
       }
     },
     describe(tab, url) {
       let entry = refs.get(tab.id);
+      if (entry && (entry.windowChanged || entry.windowId !== tab.windowId)) {
+        this.forget(tab.id);
+        entry = undefined;
+      }
       if (!entry) {
-        entry = { id: tab.id, ref: `${generation}.${crypto.randomUUID()}`, navigation: 0, adoption: 0 };
+        entry = { id: tab.id, windowId: tab.windowId, ref: `${generation}.${crypto.randomUUID()}`, navigation: 0, adoption: 0 };
         refs.set(tab.id, entry);
         tabs.set(entry.ref, entry);
       }
@@ -156,13 +161,13 @@ function normalWindow(window) {
   return window?.type === "normal" && window.incognito === false && Number.isSafeInteger(window.id) && window.id >= 0;
 }
 
-async function currentTab(state, entry) {
+async function currentTab(state, entry, pinWindow = false) {
   if (!entry || !state.active() || state.tab(entry.ref) !== entry) return null;
   const tab = await chrome.tabs.get(entry.id).catch(() => null);
-  if (!regular(tab)) return null;
+  if (!regular(tab) || (pinWindow && tab.windowId !== entry.windowId)) return null;
   const window = await chrome.windows.get(tab.windowId).catch(() => null);
   return state.active() && state.tab(entry.ref) === entry && normalWindow(window) &&
-    window.id === tab.windowId && tab.id === entry.id ? tab : null;
+    (!pinWindow || !entry.windowChanged) && window.id === tab.windowId && tab.id === entry.id ? tab : null;
 }
 
 function changed(url) {
@@ -188,6 +193,12 @@ function boundary(tab, expected) {
   return null;
 }
 
+function readBoundary(tab, expected, followInitialLoad) {
+  const address = tab?.pendingUrl ?? tab?.url;
+  if (!followInitialLoad && (address === "" || address === "about:blank")) return { status: "page_loading" };
+  return boundary(tab, expected);
+}
+
 async function topDocument(tabId) {
   return chrome.webNavigation.getFrame({ tabId, frameId: 0 }).catch(() => null);
 }
@@ -206,7 +217,7 @@ async function guardedRead(state, data, expires) {
   let expected = httpURL(data.expected_url).href;
   const entry = state.tab(data.ref);
   const navigation = entry?.documentNavigation ?? 0, eventBase = entry?.navigation;
-  const before = await currentTab(state, entry);
+  const before = await currentTab(state, entry, true);
   let redirected = false, initialDocument;
   if (data.follow_redirects) {
     if (!entry?.initialLoad || entry.initialURL !== expected || !before) return readChanged("initial_navigation_unavailable");
@@ -218,7 +229,7 @@ async function guardedRead(state, data, expires) {
     redirected = evidence.redirected;
     initialDocument = evidence.documentId;
   }
-  const mismatch = boundary(before, expected);
+  const mismatch = readBoundary(before, expected, data.follow_redirects);
   if (mismatch) return mismatch.status === "target_changed" ? {...mismatch, read_guard: before ? "tab_url_changed" : "tab_unavailable"} :
     redirected ? {status: "page_loading"} : mismatch;
   const frame = await topDocument(entry.id);
@@ -226,7 +237,7 @@ async function guardedRead(state, data, expires) {
   // Chrome 120+ supports both documentIds injection and webNavigation document IDs.
   // If a document ID is unavailable, never fall back to frame-only injection.
   if (!activeDocument(frame, expected)) return { status: "read_unavailable", final_url: expected };
-  if (!state.active() || state.tab(data.ref) !== entry || (entry.documentNavigation ?? 0) !== navigation ||
+  if (!state.active() || state.tab(data.ref) !== entry || entry.windowChanged || (entry.documentNavigation ?? 0) !== navigation ||
       (initialDocument && frame.documentId !== initialDocument)) return readChanged(
     initialDocument && frame.documentId !== initialDocument ? "document_identity_changed" : "tab_state_changed",
     undefined, navigationSince(entry, eventBase));
@@ -247,12 +258,12 @@ async function guardedRead(state, data, expires) {
     // A disappearing document and an injection permission failure both return no content.
   }
 
-  const after = await currentTab(state, entry);
-  const postMismatch = boundary(after, expected);
+  const after = await currentTab(state, entry, true);
+  const postMismatch = readBoundary(after, expected, data.follow_redirects);
   if (postMismatch) return postMismatch.status === "target_changed" ? {...postMismatch, read_guard: after ? "tab_url_changed" : "tab_unavailable"} :
     redirected ? {status: "page_loading"} : postMismatch;
   const postFrame = await topDocument(entry.id);
-  if (!state.active() || state.tab(data.ref) !== entry || (entry.documentNavigation ?? 0) !== navigation || !activeDocument(postFrame, expected) ||
+  if (!state.active() || state.tab(data.ref) !== entry || entry.windowChanged || (entry.documentNavigation ?? 0) !== navigation || !activeDocument(postFrame, expected) ||
       postFrame.documentId !== frame.documentId) return readChanged(
     !postFrame ? "frame_unavailable" : postFrame.documentId !== frame.documentId ? "document_identity_changed" :
       postFrame.url !== expected ? "frame_url_changed" : "tab_state_changed", httpURL(postFrame?.url),
@@ -787,9 +798,10 @@ chrome.tabs.onHighlighted.addListener(({ tabIds, windowId }) => {
   if (!tabIds.length) changedTab("selection", windowId);
   for (const tabId of tabIds) changedTab("selection", windowId, tabId);
 });
-for (const name of ["onAttached", "onDetached", "onMoved"]) {
-  chrome.tabs[name].addListener(tabId => changedTab("adoption", undefined, tabId));
+for (const name of ["onAttached", "onDetached"]) {
+  chrome.tabs[name].addListener(tabId => changedTab("window_changed", undefined, tabId));
 }
+chrome.tabs.onMoved.addListener(tabId => changedTab("adoption", undefined, tabId));
 chrome.tabs.onUpdated.addListener((tabId, change) => {
   if ("pinned" in change || "groupId" in change) changedTab("adoption", undefined, tabId);
   if ("url" in change || "pendingUrl" in change || change.status === "loading" || change.discarded === true) observeEvent("capture_identity", undefined, tabId);

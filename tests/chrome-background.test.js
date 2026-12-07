@@ -691,6 +691,42 @@ test("read does not inject into a private, changed, or pending target or accept 
   assert.deepEqual(browser.calls.execute, []);
 });
 
+test("re-anchoring a read pins the new document on the original tab and window", async () => {
+  const browser = production([{ id: 1, title: "Example" }]);
+  browser.windows([{ id: 1, type: "normal", incognito: false, focused: true },
+    { id: 2, type: "normal", incognito: false, focused: false }]);
+  const { tabs: [tab] } = await browser.request("find", { url: browser.url });
+  const args = { ref: tab.ref, expected_url: browser.url };
+  const destination = "https://another.test/final?q=1#part";
+  browser.tabs.get(1).url = "about:blank";
+  assert.deepEqual(await browser.request("read", args), { status: "page_loading" });
+  assert.deepEqual(browser.calls.execute, []);
+  browser.tabs.get(1).url = browser.url;
+  browser.duringInjection(() => {
+    browser.tabs.get(1).url = destination;
+    browser.frame({ url: destination, documentId: "new-document" });
+    browser.events.committed({ tabId: 1, frameId: 0 });
+  });
+  assert.deepEqual(await browser.request("read", args),
+    { status: "target_changed", final_url: destination, read_guard: "tab_url_changed" });
+  browser.duringInjection(() => {});
+  browser.probe({ final_url: destination, text: "New text" });
+  const newArgs = { ...args, expected_url: destination };
+  const read = await browser.request("read", newArgs);
+  assert.equal(read.text, "New text");
+  assert.equal(read.redirected, undefined);
+  assert.deepEqual(browser.calls.execute.at(-1).target, { tabId: 1, documentIds: ["new-document"] });
+  browser.tabs.get(1).windowId = 2;
+  assert.deepEqual(await browser.request("read", newArgs), { status: "target_changed", read_guard: "tab_unavailable" });
+  const { tabs: [moved] } = await browser.request("find", { url: destination });
+  assert.notEqual(moved.ref, tab.ref);
+  browser.events.detach(1);
+  browser.events.attach(1);
+  assert.deepEqual(await browser.request("read", { ...newArgs, ref: moved.ref }),
+    { status: "target_changed", read_guard: "tab_unavailable" });
+  assert.equal(browser.calls.execute.length, 2);
+});
+
 test("read remains framed with worst-case JSON escapes rather than dropping the connection", async () => {
   const browser = production([{ id: 1, title: "Example" }]);
   const { tabs: [tab] } = await browser.request("find", { url: browser.url });
