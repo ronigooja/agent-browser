@@ -81,6 +81,8 @@ class Fake:
             return self.personal_restore_reply
         if operation == "tab":
             return self.tab_reply
+        if operation == "page":
+            return {"status": "ok", "final_url": payload["expected_url"]}
         raise AssertionError(operation)
 
     def profiles(self):
@@ -150,6 +152,30 @@ class ServerTest(unittest.TestCase):
 
     def setup(self, action, browser="chrome", owner="test-session", **args):
         return self.call("setup_extension", {"action": action, "browser": browser, **args}, owner)
+
+    def test_created_read_tab_ref_is_scoped_and_distinct_from_cleanup(self):
+        self.chrome.created()
+        answer = self.read()
+        self.assertEqual(answer["status"], "ok")
+        ref, cleanup = answer["tab_ref"], answer["cleanup_token"]
+        self.assertNotEqual(ref, cleanup)
+        self.assertEqual(self.call("browser_page", {"browser": "chrome", "action": "info", "tab_ref": ref})["status"], "ok")
+        self.chrome.tab_reply = {"status": "ok"}
+        args = {"browser": "chrome", "action": "close", "tab_ref": ref}
+        self.assertEqual(self.call("browser_tabs", args, owner="other")["status"], "target_changed")
+        self.assertEqual(self.call("cleanup_tab", {"cleanup_token": ref})["status"], "cleanup_unavailable")
+        self.assertEqual(self.call("browser_tabs", dict(args, tab_ref=cleanup))["status"], "target_changed")
+        self.assertEqual(self.call("browser_tabs", args)["status"], "ok")
+
+    def test_created_read_retry_has_ref_but_reused_read_does_not(self):
+        self.assertNotIn("tab_ref", self.read())
+        self.chrome.created()
+        self.chrome.pages = [{"status": "verification_required", "final_url": URL}]
+        answer = self.read()
+        self.assertEqual(answer["status"], "verification_required")
+        self.assertIn("tab_ref", answer)
+        self.assertIn("resume_token", answer)
+        self.assertNotIn("tab_ref", self.read(resume_token=answer["resume_token"]))
 
     def test_list_candidate_session_read_revalidates_safari_tab(self):
         for private in (False, True):
@@ -371,11 +397,11 @@ class ServerTest(unittest.TestCase):
                 output = self.read(browser)
                 self.assertEqual(output["status"], status)
                 self.assertIn("No foreground fallback was attempted", output["message"])
-                self.assertEqual("yellow minimize button" in output["message"], status == "window_not_ready")
+                self.assertEqual("complete, consistent window and tab state" in output["message"], status == "window_not_ready")
                 self.assertNotIn("cleanup_token", output)
                 self.assertEqual([operation for operation, _, _ in backend.calls], ["status", "find", "window_snapshot"])
 
-    def test_background_tab_open_asks_to_minimize_only_when_the_selected_window_is_not_ready(self):
+    def test_background_tab_open_reports_incomplete_state_only_when_the_selected_window_is_not_ready(self):
         for browser in ("chrome", "safari"):
             backend = getattr(self, browser)
             for ready in (False, True):
@@ -385,7 +411,7 @@ class ServerTest(unittest.TestCase):
                     backend.window_snapshot = snapshot(window(ready=ready))
                     output = self.call("browser_tabs", {"browser": browser, "action": "open_background", "url": URL})
                     self.assertEqual(output["status"], "ok" if ready else "window_not_ready")
-                    self.assertEqual("yellow minimize button" in output.get("message", ""), not ready)
+                    self.assertEqual("complete, consistent window and tab state" in output.get("message", ""), not ready)
                     ops = ["status", "find", "window_snapshot"]
                     self.assertEqual([op for op, _, _ in backend.calls], ops + (["open"] if ready else []))
 
@@ -395,7 +421,7 @@ class ServerTest(unittest.TestCase):
                 self.chrome.pages = [{"status": status}] * 34
                 output = self.read(wait_for_selector="article")
                 self.assertEqual(output["status"], status)
-                self.assertNotIn("yellow minimize button", output["message"])
+                self.assertNotIn("complete, consistent window and tab state", output["message"])
 
     def test_background_refuses_malformed_snapshots(self):
         self.chrome.tabs = []
@@ -408,7 +434,7 @@ class ServerTest(unittest.TestCase):
                 self.chrome.window_snapshot = windows
                 output = self.read()
                 self.assertEqual(output["status"], "window_snapshot_unavailable")
-                self.assertNotIn("yellow minimize button", output["message"])
+                self.assertNotIn("complete, consistent window and tab state", output["message"])
                 self.assertEqual(self.chrome.calls[-1][0], "window_snapshot")
 
     def test_chrome_unverified_first_navigation_never_suggests_a_retry_policy(self):
@@ -1074,7 +1100,7 @@ class ServerTest(unittest.TestCase):
                     self.assertEqual((result["status"], result["final_url"]), ("ok", final))
                     self.assertNotIn("redirected", result)
 
-    def test_safari_reports_changed_address_without_following_or_retrying(self):
+    def test_safari_follows_changed_address_on_created_ref(self):
         cases = (("https://destination.test/new?q=private#private", "https://destination.test/new?REDACTED#REDACTED"),
                  (ADDED, sanitized_url(ADDED)))
         for final, safe in cases:
@@ -1083,16 +1109,17 @@ class ServerTest(unittest.TestCase):
                     self.safari.calls.clear()
                     self.safari.created(url=final if changed_on_open else URL)
                     self.safari.opened["redirect_tracking"] = True  # An older extension cannot opt in.
-                    self.safari.pages = [{"status": "ok", "final_url": final, "text": "Do not return", "redirected": True}]
+                    self.safari.pages = ([] if changed_on_open else [{"status": "target_changed", "final_url": final}]) + [
+                        {"status": "ok", "final_url": final, "text": "Destination"}] * 8
                     output = self.read("safari", url_policy="allow_added_query")
-                    self.assertEqual((output["status"], output["observed_url"]), ("target_changed", safe))
-                    self.assertTrue({"text", "redirected", "retry_url_policy", "resume_token"}.isdisjoint(output))
+                    self.assertEqual((output["status"], output["final_url"], output["redirected"]), ("ok", safe, True))
+                    self.assertEqual(output["text"], "Destination")
                     reads = [payload for op, payload, _ in self.safari.calls if op == "read"]
-                    self.assertEqual(reads, [] if changed_on_open else [{"ref": tab()["ref"], "expected_url": URL}])
+                    self.assertEqual(reads[0]["expected_url"], final if changed_on_open else URL)
+                    self.assertTrue(all(p["ref"] == tab()["ref"] and p["expected_url"] == final for p in reads[1:]))
 
-    def test_safari_waits_on_created_ref_but_does_not_look_up_a_changed_tab(self):
-        destination = "https://other.test/final"
-        for final in (None, destination):
+    def test_safari_does_not_follow_an_unidentified_changed_document(self):
+        for final in (None, "file:///private", "https://user:password@example.com/"):
             with self.subTest(final=final):
                 self.safari.calls.clear()
                 self.safari.created()
@@ -1100,12 +1127,44 @@ class ServerTest(unittest.TestCase):
                 self.safari.pages = [{"status": "page_loading"}, changed]
                 output = self.read("safari")
                 self.assertEqual(output["status"], "target_changed")
-                self.assertEqual(output.get("observed_url"), final)
+                self.assertIsNone(output.get("observed_url"))
                 self.assertNotIn("text", output)
                 self.assertEqual([op for op, _, _ in self.safari.calls],
                                  ["status", "find", "window_snapshot", "open", "read", "read"])
                 payload = {"ref": tab()["ref"], "expected_url": URL}
                 self.assertEqual([data for op, data, _ in self.safari.calls if op == "read"], [payload, payload])
+
+    def test_safari_does_not_follow_reused_or_private_tabs(self):
+        for private in (False, True):
+            with self.subTest(private=private):
+                self.safari.calls.clear()
+                self.safari.tabs = [dict(tab(), private=private)]
+                args = {"mode": "session_tab"} if private else {}
+                if private:
+                    args["candidate_token"] = self.read("safari", **args)["candidate"]["candidate_token"]
+                self.safari.pages = [{"status": "target_changed", "final_url": "https://other.test/"}]
+                output = self.read("safari", **args)
+                self.assertEqual(output["status"], "target_changed")
+                self.assertEqual(len([1 for op, _, _ in self.safari.calls if op == "read"]), 1)
+
+    def test_safari_created_tab_retries_transient_blank(self):
+        self.safari.created()
+        self.safari.pages = [{"status": "target_changed", "final_url": "about:blank"}]
+        self.assertEqual(self.read("safari")["status"], "ok")
+        reads = [payload for op, payload, _ in self.safari.calls if op == "read"]
+        self.assertGreater(len(reads), 1)
+        self.assertTrue(all(payload["expected_url"] == URL for payload in reads))
+
+    def test_safari_follows_multiple_address_changes_including_return_to_start(self):
+        self.safari.created()
+        destination = "https://other.test/"
+        self.safari.pages = [{"status": "target_changed", "final_url": destination},
+                             {"status": "target_changed", "final_url": URL}]
+        output = self.read("safari")
+        self.assertEqual((output["status"], output["final_url"], output["redirected"]),
+                         ("ok", sanitized_url(URL), True))
+        reads = [payload["expected_url"] for op, payload, _ in self.safari.calls if op == "read"]
+        self.assertEqual(reads[:3], [URL, destination, URL])
 
     def test_chrome_setup_adapter_stages_without_launching_and_does_not_pollute_stdout(self):
         class Bridge:
@@ -1158,7 +1217,7 @@ class ServerTest(unittest.TestCase):
         for field in ("selector", "max_chars", "include_links"):
             self.assertIn(field, read_tool["description"])
         self.assertIn("In Code Mode, return only fields needed for the task", read_tool["description"])
-        self.assertIn("user-action messages, and tokens needed for confirmation, resumption, or cleanup", read_tool["description"])
+        self.assertIn("user-action messages, and tokens needed for confirmation, resumption, interaction, or cleanup", read_tool["description"])
         self.assertIn("timeout is not evidence login is required", read_schema["properties"]["wait_for_selector"]["description"])
 
     def test_query_policy_preserves_key_value_multiplicity_and_fragment(self):

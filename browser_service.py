@@ -24,7 +24,7 @@ BLOCKERS = {
     "no_regular_window": "No eligible regular window was available in the connected browser profile. No foreground fallback was attempted.",
     "no_unique_focused_window": "The browser could not identify a unique regular window for a background tab. Focus the intended regular window and retry the original URL. No foreground fallback was attempted.",
     "window_snapshot_unavailable": "The browser could not verify the window and tab state needed for this request. Check the intended regular window and retry the original URL. No foreground fallback was attempted.",
-    "window_not_ready": "The intended browser window was not ready for this background operation. Ask the user to click its yellow minimize button, then wait for them to say to continue. No foreground fallback was attempted.",
+    "window_not_ready": "The browser could not verify a complete, consistent window and tab state for this background operation. Check the browser's windows and tabs, then retry. No foreground fallback was attempted.",
     "profile_required": "Open the Agent Browser toolbar popup on a regular website in the intended Safari profile and choose Connect this profile.",
     "binding_unavailable": "Open the signed AgentBrowserSafari app to check the connection. No browser operation was sent.",
     "private_access_enabled_or_unverified": "This Safari extension version does not support enabling Private Browsing access. Check for a matching signed update. No page was accessed.",
@@ -379,7 +379,7 @@ class BrowserService:
         return result("tab_ambiguous", browser, "More than one tab matches. Ask the user which tab is intended; do not guess.",
                       candidate_count=len(matches), candidates=choices)
 
-    def read(self, args, scope, list_candidates=None):
+    def read(self, args, scope, list_candidates=None, issue_target=None):
         allowed = {"browser", "url", "mode", "url_policy", "candidate_token", "resume_token",
                    "selector", "wait_for_selector", "include_links", "max_chars"}
         if not isinstance(args, dict) or args.keys() - allowed:
@@ -423,7 +423,7 @@ class BrowserService:
 
         fields = {}
         try:
-            response = self.read_selected(args, scope, browser, mode, url, expected, policy, candidate, owned, fields)
+            response = self.read_selected(args, scope, browser, mode, url, expected, policy, candidate, owned, fields, issue_target)
         except (ValueError, TypeError, KeyError, AttributeError):
             response = blocker(browser, {"status": "browser_error"})
         # Limit only the returned text, not the text used to detect when a page settles.
@@ -442,7 +442,7 @@ class BrowserService:
                 fields["resume_token"] = retry
         return dict(response, **fields)
 
-    def read_selected(self, args, scope, browser, mode, url, expected, policy, candidate, owned, fields):
+    def read_selected(self, args, scope, browser, mode, url, expected, policy, candidate, owned, fields, issue_target=None):
         # A candidate or created-tab reference belongs to its old connection; do not wake for it.
         state = self.background_status(browser, allow_wake=owned is None and candidate is None)
         if state["status"] != "ok":
@@ -509,10 +509,16 @@ class BrowserService:
                     policy = "exact"
                     confirmed = True  # Keep the reconciled ref and address pinned for this read.
                 reason = url_mismatch(tab.url, expected, "exact" if browser == "safari" else policy)
-                if reason and not redirect_tracking:
+                if reason and not redirect_tracking and not (browser == "safari" and sanitized_url(tab.url)):
                     return (safari_observed_address(reason, tab.url) if browser == "safari"
                             else mismatch(browser, reason, tab.url))
-        return self.read_tab(args, browser, url, expected, policy, tab, created, confirmed, redirect_tracking)
+        response = self.read_tab(args, browser, url, expected, policy, tab, created, confirmed, redirect_tracking)
+        if (issue_target and fields.get("tab_disposition") == "created" and created
+                and response["status"] in ("ok", "verification_required", "passive_challenge", "page_loading", "no_content", "content_not_ready")):
+            target_url = response.get("final_url", tab.url)
+            url_key(target_url)
+            fields.update(issue_target(browser, Tab(tab.ref, target_url, tab.title), scope))
+        return response
 
     def read_tab(self, args, browser, url, expected, policy, tab, created, confirmed, redirect_tracking=False):
         payload = {"ref": tab.ref, "expected_url": with_root_path(url) if redirect_tracking else tab.url}
@@ -526,20 +532,29 @@ class BrowserService:
         successful_read = False
         deadline = content_deadline
         safari_created = browser == "safari" and created
+        safari_redirected = bool(safari_created and url_mismatch(tab.url, expected, "exact"))
         while True:
             page = self.request(browser, "read", payload, min(REQUEST_TIMEOUT, max(0.001, deadline - self.clock())))
             status = page["status"]
             observed = page.get("final_url", page.get("document_url"))
             verified_redirect = redirect_tracking and page.get("redirected") is True and sanitized_url(observed) is not None
             if not verified_redirect and observed is not None and observed != payload["expected_url"]:
-                reason = url_mismatch(observed, expected, "exact" if safari_created else policy)
+                reason = url_mismatch(observed, url_key(payload["expected_url"]) if safari_created else expected,
+                                      "exact" if safari_created else policy)
                 if reason and not (status == "target_changed" and created and observed in ("", "about:blank")):
-                    if safari_created and sanitized_url(observed):
-                        return safari_observed_address(reason, observed)
+                    if safari_created and status == "target_changed" and sanitized_url(observed) and self.clock() < content_deadline:
+                        payload["expected_url"] = observed
+                        safari_redirected = True
+                        settled = latest = None
+                        self.sleep(min(0.25, max(0, content_deadline - self.clock())))
+                        continue
                     return read_mismatch(browser, page, reason, observed, payload["expected_url"])
                 if status != "target_changed":
                     return read_mismatch(browser, page, "document_url_changed", observed, payload["expected_url"])
             if status == "target_changed":
+                if safari_created and observed in ("", "about:blank") and self.clock() < content_deadline:
+                    self.sleep(min(0.25, max(0, content_deadline - self.clock())))
+                    continue
                 if (browser == "chrome" and created and redirect_tracking and not confirmed
                         and initial_nav_retry and not successful_read
                         and page.get("read_guard") == "tab_state_changed"
@@ -576,7 +591,9 @@ class BrowserService:
                         return result(status, browser, PAGE_MESSAGES[status])
                     deadline, interval = content_deadline, 0.25
                 else:
-                    final = result("ok", browser, **fields, **({"redirected": True} if verified_redirect else {}))
+                    if safari_redirected:
+                        fields["final_url"] = sanitized_url(page.get("final_url"))
+                    final = result("ok", browser, **fields, **({"redirected": True} if verified_redirect or safari_redirected else {}))
                     if not created or "wait_for_selector" in args:
                         return final
                     # A page this read just created may still be rendering. Without a selector to wait for,
@@ -601,7 +618,7 @@ class BrowserService:
                 status, interval = "passive_challenge", 1
             elif status in PAGE_MESSAGES:
                 return result(status, browser, PAGE_MESSAGES[status],
-                              **({"final_url": sanitized_url(observed), "redirected": True} if verified_redirect else {}))
+                              **({"final_url": sanitized_url(observed), "redirected": True} if (verified_redirect or safari_redirected) and sanitized_url(observed) else {}))
             else:
                 return blocker(browser, page)
             remaining = deadline - self.clock()
