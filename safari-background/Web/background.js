@@ -304,6 +304,12 @@ async function pinDocument({ref, expected_url}, expires, committedOnly = false) 
   const pin = await topDocument(entry.id);
   if (selection !== selectionEpoch) return changed(undefined, "selection_changed");
   if (refs.get(ref) !== entry) return changed(undefined, "ref_replaced");
+  // A commit after the window snapshot can leave the frame as the first source of
+  // the new address. Report it without extracting; a later read must pin it anew.
+  if (committedOnly && !entry.personalReadDocument && pin?.url !== expected) {
+    const address = httpURL(pin?.url);
+    if (address && trustedDocument(pin, address.href)) return changed(address, "frame_address_differs");
+  }
   if (entry.navigation !== navigation) return changed(undefined, "navigation_during_pin");
   if (!trustedDocument(pin, expected)) return changed(undefined, "document_untrusted_on_recheck");
   if (pin.documentId !== frame.documentId) return changed(undefined, "document_id_changed");

@@ -15,7 +15,7 @@ const existing = {id: 1, windowId: 7, incognito: false, active: true, url};
 const viewportCrop = {x: 0, y: 0, width: 800, height: 600, viewport_width: 800, viewport_height: 600};
 
 async function harness({windows = [], grant = true, privateAccess = false, ignoreDocumentTarget = false,
-  getAll, nativeMessage, checkPrivate, pageResult, captureImage, operationChangedDocument = false,
+  getAll, nativeMessage, checkPrivate, pageResult, readResult, captureImage, operationChangedDocument = false,
   captureEvent, redirect, createdRedirect, qualificationEvent, qualificationThrows = false, checkGrant, focusPageSignal = "valid", initiallySelected = true,
   personal = false, delayedWindowCreated = false, refuseFocus = false, blankReads = 0, committedAddress, resultTimerLag = 0} = {}) {
   let reads = 0, blankTarget;
@@ -39,6 +39,7 @@ async function harness({windows = [], grant = true, privateAccess = false, ignor
   const onUpdated = events(), onReplaced = events(), onDetached = events(), onAttached = events();
   const requestStart = events(), requestRedirect = events(), requestDone = events(), requestError = events();
   let deferredCreated, populatedSnapshots = 0;
+  let beforeFrame;
   const profile = personal ? "00000000-0000-0000-0000-000000000001" : randomUUID();
   const storage = {};
   const window = () => windows[0];
@@ -134,8 +135,11 @@ async function harness({windows = [], grant = true, privateAccess = false, ignor
       },
       update: async () => { focuses++; if (refuseFocus) return; windows = [{...window(), focused: true}]; onFocusChanged.fire(); }},
     webNavigation: {onBeforeNavigate: listener, onCommitted,
-      getFrame: async ({tabId}) => ({url: window()?.tabs.find(tab => tab.id === tabId)?.url, documentId: frameId,
-        parentFrameId: -1, errorOccurred: false})},
+      getFrame: async ({tabId}) => {
+        beforeFrame?.();
+        return {url: windows.flatMap(row => row.tabs).find(tab => tab.id === tabId)?.url, documentId: frameId,
+          parentFrameId: -1, errorOccurred: false};
+      }},
     ...(createdRedirect ? {webRequest: {onBeforeRequest: requestStart, onBeforeRedirect: requestRedirect,
       onCompleted: requestDone, onErrorOccurred: requestError}} : {}),
     scripting: {executeScript: async ({target, func, args}) => {
@@ -144,7 +148,8 @@ async function harness({windows = [], grant = true, privateAccess = false, ignor
       const currentFrame = frameId;
       const result = func.name === "noDataMarker" ? true : args?.[0].kind ?
         (pageResult?.(args[0]) ?? {status: "ok", final_url: args[0].expectedURL,
-           ...(args[0].kind === "capture_geometry" ? {crop: viewportCrop} : {})}) : {status: "ok", final_url: args?.[0]?.expectedURL ?? url, text: "fixture"};
+           ...(args[0].kind === "capture_geometry" ? {crop: viewportCrop} : {})}) :
+        readResult?.(args[0]) ?? {status: "ok", final_url: args?.[0]?.expectedURL ?? url, text: "fixture"};
       if (operationChangedDocument && args?.[0].kind) {
         frameId = randomUUID();
         onCommitted.fire({tabId: target.tabId, frameId: 0});
@@ -174,8 +179,13 @@ async function harness({windows = [], grant = true, privateAccess = false, ignor
        return execute({operation: "personal_open_target_restore", payload: {url: target}, expires: now + 10000}, undefined,
           authorize ?? (async () => ({status: "front_window_authorized", expires: now + 250})), handback);
      },
-     replaceDocument: () => { frameId = randomUUID(); onCommitted.fire({tabId: window().tabs[0].id, frameId: 0, documentId: frameId}); },
+     replaceDocument: (tabId = window().tabs[0].id, emitCommit = true) => {
+       frameId = randomUUID();
+       if (emitCommit) onCommitted.fire({tabId, frameId: 0, documentId: frameId});
+     },
+     beforeFrame: callback => { beforeFrame = callback; },
      replaceTab: () => { onReplaced.fire(window().tabs[0].id, window().tabs[0].id); },
+     replaceWindows: rows => { windows = rows; },
      setTabAddress: (id, address, pendingUrl) => {
        windows = windows.map(w => ({...w, tabs: w.tabs.map(tab => tab.id === id ? {...tab, url: address, pendingUrl} : tab)}));
      },
@@ -619,6 +629,65 @@ test("regular and explicitly selected private refs can pin a document after its 
   }
 });
 
+test("a commit between the window snapshot and final pre-read frame check reports the new address", async () => {
+  for (const emitCommit of [true, false]) {
+    const source = "http://127.0.0.1:8765/a.html", destination = "http://127.0.0.1:8765/b.html";
+    const browser = await harness({windows: windowWithTab(), readResult: ({expectedURL, waitForSelector}) => {
+      assert.equal(waitForSelector, "#late");
+      return expectedURL === source ? {status: "content_not_ready"} :
+        {status: "ok", final_url: destination, text: "Destination"};
+    }});
+    const snapshot = await browser.call("window_snapshot", {});
+    const opened = await browser.call("open", {url: source, window_ref: snapshot.windows[0].ref});
+    const {tabs: [tab]} = await browser.call("find", {url: source});
+    assert.equal(tab.ref, opened.tab.ref);
+    const read = expected_url => browser.call("read", {ref: tab.ref, expected_url, wait_for_selector: "#late"});
+    assert.equal((await read(source)).status, "content_not_ready");
+    const before = browser.counters().scripts;
+    let frameChecks = 0;
+    browser.beforeFrame(() => {
+      if (++frameChecks !== 2) return;
+      browser.setTabAddress(2, destination);
+      browser.replaceDocument(2, emitCommit);
+    });
+    const changed = await read(source);
+    assert.equal(changed.status, "target_changed");
+    assert.equal(changed.final_url, destination);
+    assert.equal(changed.text, undefined);
+    assert.equal(browser.counters().scripts, before);
+    const result = await read(destination);
+    assert.equal(result.status, "ok");
+    assert.equal(result.final_url, destination);
+    assert.equal(result.text, "Destination");
+  }
+});
+
+test("a replacement tab or a different window cannot satisfy a new address pin", async () => {
+  for (const [id, windowId] of [[2, 7], [1, 8]]) {
+    const browser = await harness({windows: windowWithTab()});
+    const {tabs: [{ref}]} = await browser.call("find", {url});
+    const destination = `${url}next`;
+    browser.replaceWindows([{...windowWithTab()[0], id: windowId, tabs: [{...existing, id, windowId, url: destination}]}]);
+    const result = await browser.call("read", {ref, expected_url: destination});
+    assert.equal(result.status, "target_changed");
+    assert.equal(result.reason, "tab_not_found");
+    assert.equal(browser.counters().scripts, 0);
+  }
+});
+
+test("read discards results if the document UUID changes at the same address during extraction", async () => {
+  let browser;
+  browser = await harness({windows: windowWithTab(), readResult: ({expectedURL}) => {
+    browser.replaceDocument(existing.id, false);
+    return {status: "ok", text: "Stale content", final_url: expectedURL};
+  }});
+  const {tabs: [{ref}]} = await browser.call("find", {url});
+  const result = await browser.call("read", {ref, expected_url: url});
+  assert.equal(result.status, "target_changed");
+  assert.equal(result.reason, "document_id_changed_after");
+  assert.equal(result.text, undefined);
+});
+
 test("Personal opens the exact requested URL once and returns the pinned tab after native handback", async () => {
   const target = "https://requested.test/path?story=1#main";
   const b = await harness({personal: true, delayedWindowCreated: true});
@@ -636,9 +705,17 @@ test("Personal opens the exact requested URL once and returns the pinned tab aft
   assert.equal(candidate.ownership, undefined);
   const read = {ref: candidate.tab.ref, expected_url: target};
   assert.equal((await b.call("read", read)).status, "ok");
+  const destination = "https://requested.test/next";
+  b.setTabAddress(existing.id, destination);
+  b.replaceDocument(existing.id, false);
+  const unverified = await b.call("read", {...read, expected_url: destination});
+  assert.equal(unverified.status, "target_changed");
+  assert.equal(unverified.reason, "document_not_original");
   b.replaceDocument();
-  assert.equal((await b.call("read", read)).status, "target_changed");
-  const found = await b.call("find", {url: target});
+  const forgotten = await b.call("read", {...read, expected_url: destination});
+  assert.equal(forgotten.status, "target_changed");
+  assert.equal(forgotten.reason, "document_replaced");
+  const found = await b.call("find", {url: destination});
   assert.notEqual(found.tabs[0].ref, candidate.tab.ref);
   assert.equal(handbacks, 1);
   assert.equal(b.windowCreates.length, 1);
