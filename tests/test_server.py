@@ -1283,9 +1283,15 @@ class ServerTest(unittest.TestCase):
         read_tool = next(tool for tool in replies[-1]["result"]["tools"] if tool["name"] == "read_page")
         for field in ("selector", "max_chars", "include_links"):
             self.assertIn(field, read_tool["description"])
-        self.assertIn("In Code Mode, return only fields needed for the task", read_tool["description"])
-        self.assertIn("user-action messages, and tokens needed for confirmation, resumption, interaction, or cleanup", read_tool["description"])
-        self.assertIn("timeout is not evidence login is required", read_schema["properties"]["wait_for_selector"]["description"])
+        self.assertIn("search('tools.agent_browser.read_page')", instructions)
+        self.assertIn("return only signatures", instructions)
+        self.assertIn("same execute call", instructions)
+        self.assertIn("tokens needed for confirmation, resumption, interaction or cleanup", instructions)
+        self.assertIn("Keep every cleanup_token", instructions)
+        setup = next(tool for tool in replies[-1]["result"]["tools"] if tool["name"] == "setup_extension")
+        guidance = setup["inputSchema"]["properties"]["action"]["description"]
+        self.assertIn("Verify uninstall with check", guidance)
+        self.assertIn("safari_window_unconfirmed inspect only", guidance)
 
     def test_query_policy_preserves_key_value_multiplicity_and_fragment(self):
         expected = url_key(URL)
