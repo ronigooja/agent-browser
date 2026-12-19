@@ -1053,6 +1053,19 @@ test("click_at maps normalized coordinates to absolute screen points", async () 
   assert.equal(result.y, 50 + (900 - 800) + 0.25 * 800);
 });
 
+test("click_at slide maps both endpoints to absolute screen points", async () => {
+  const browser = await harness({windows: windowWithTab()});
+  const ref = (await browser.call("list", {})).tabs[0].ref;
+  assert.equal((await browser.call("click_at", {ref, expected_url: url, x: 0.5, y: 0.5, to_x: 0.8})).status, "invalid_request");
+  assert.equal((await browser.call("click_at", {ref, expected_url: url, x: 0.5, y: 0.5, to_x: 0.8, to_y: "0.5"})).status, "invalid_request");
+  const result = await browser.call("click_at", {ref, expected_url: url, x: 0.2, y: 0.5, to_x: 0.8, to_y: 0.25});
+  assert.equal(result.status, "ok");
+  assert.equal(result.x, 100 + 0.2 * 1000);
+  assert.equal(result.y, 50 + (900 - 800) + 0.5 * 800);
+  assert.equal(result.to_x, 100 + 0.8 * 1000);
+  assert.equal(result.to_y, 50 + (900 - 800) + 0.25 * 800);
+});
+
 test("discards a replaced document's result, and does not claim a mutation failed", async () => {
   for (const [kind, status] of [["info", "target_changed"], ["click", "action_unconfirmed"]]) {
     const browser = await harness({windows: windowWithTab(), operationChangedDocument: true});

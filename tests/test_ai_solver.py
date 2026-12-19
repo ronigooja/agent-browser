@@ -102,10 +102,15 @@ class ResolveTests(unittest.TestCase):
         self.assertEqual(AISolver._parse_action('{"x":0.5,"y":0.25}'), {"action": "click", "x": 0.5, "y": 0.25})
         self.assertEqual(AISolver._parse_action('{"action":"unsolvable"}'), {"action": "unsolvable"})
         self.assertEqual(AISolver._parse_action('```json\n{"x":0.5,"y":0.5}\n```'), {"action": "click", "x": 0.5, "y": 0.5})
+        self.assertEqual(AISolver._parse_action('{"action":"slide","from":{"x":0.5,"y":0.5},"to":{"x":0.8,"y":0.5}}'),
+                         {"action": "slide", "from": {"x": 0.5, "y": 0.5}, "to": {"x": 0.8, "y": 0.5}})
         self.assertIsNone(AISolver._parse_action('{"x":1.5,"y":0.5}'))
         self.assertIsNone(AISolver._parse_action('{"x":0.5}'))
         self.assertIsNone(AISolver._parse_action('{"action":"done"}'))
         self.assertIsNone(AISolver._parse_action('not json'))
+        self.assertIsNone(AISolver._parse_action('{"action":"slide","from":{"x":0.5,"y":0.5},"to":{"x":1.5,"y":0.5}}'))
+        self.assertIsNone(AISolver._parse_action('{"action":"slide","from":{"x":0.5,"y":0.5}}'))
+        self.assertIsNone(AISolver._parse_action('{"action":"slide","from":{"x":0.5,"y":"0.5"},"to":{"x":0.8,"y":0.5}}'))
 
     def test_disabled_returns_none_without_calls(self):
         service = FakeService()
@@ -139,6 +144,24 @@ class ResolveTests(unittest.TestCase):
         chat.assert_called_once()
         clicks = [call for call in service.calls if call[0] == "click_at"]
         self.assertEqual(clicks[0][1], {"ref": "ref", "expected_url": "https://e.com/", "x": 0.5, "y": 0.4})
+
+    def test_slide_dispatches_click_at_with_endpoint(self):
+        service = FakeService({
+            "list": {"status": "ok", "tabs": []},
+            "tab": {"status": "ok"},
+            "capture": {"status": "ok", "image": PNG},
+            "read": {"status": "ok", "text": "Hello", "title": "T", "final_url": "https://e.com/", "truncated": False},
+        })
+        solver = AISolver(config=ai_config(max_attempts=1))
+        with mock.patch.object(solver, "_chat",
+                               return_value='{"action":"slide","from":{"x":0.2,"y":0.5},"to":{"x":0.8,"y":0.5}}') as chat:
+            result = solver.resolve(service, "chrome", "ref", "https://e.com/", "hcaptcha")
+        self.assertIsNotNone(result)
+        self.assertEqual(result["status"], "ok")
+        chat.assert_called_once()
+        clicks = [call for call in service.calls if call[0] == "click_at"]
+        self.assertEqual(clicks[0][1], {"ref": "ref", "expected_url": "https://e.com/",
+                                        "x": 0.2, "y": 0.5, "to_x": 0.8, "to_y": 0.5})
 
     def test_gives_up_after_max_attempts(self):
         service = FakeService({

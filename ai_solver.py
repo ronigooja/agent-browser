@@ -26,11 +26,11 @@ from browser_policy import page_output, result
 DEFAULT_CONFIG_PATH = Path("~/.config/agent-browser/config.json").expanduser()
 
 SYSTEM_PROMPT = (
-    "You are a browser automation assistant. You are shown a screenshot of a web page. "
-    "Reply with a single JSON object giving the normalized coordinates of the point to "
-    "click: {\"x\":0.5,\"y\":0.5}, where x is horizontal 0..1 (left to right) and y is "
-    "vertical 0..1 (top to bottom). If there is nothing meaningful to click, reply "
-    "{\"action\":\"unsolvable\"}. Return only the JSON object, with no commentary."
+    "This is an image. Follow the instructions shown in the image and output the operation as "
+    "JSON only. Click a point: {\"action\":\"click\",\"x\":0.5,\"y\":0.5}. Drag from one point "
+    "to another: {\"action\":\"slide\",\"from\":{\"x\":0.5,\"y\":0.5},\"to\":{\"x\":0.8,\"y\":0.5}}. "
+    "x is horizontal 0..1 (left to right), y is vertical 0..1 (top to bottom). If there is nothing "
+    "to do, return {\"action\":\"unsolvable\"}. Return only the JSON."
 )
 
 # A read that resolves to one of these is still settling or challenged; keep trying.
@@ -129,7 +129,11 @@ class AISolver:
             action = self._decide(png)
             if action is None or action.get("action") == "unsolvable":
                 return None
-            self._click_at(service, browser, ref, expected_url, action["x"], action["y"])
+            if action["action"] == "slide":
+                self._click_at(service, browser, ref, expected_url, action["from"]["x"], action["from"]["y"],
+                               action["to"]["x"], action["to"]["y"])
+            else:
+                self._click_at(service, browser, ref, expected_url, action["x"], action["y"])
             solved, status = self._settle(service, browser, ref, expected_url)
             if solved is not None or status not in PROGRESS:
                 return solved
@@ -248,20 +252,33 @@ class AISolver:
         def number(value):
             return isinstance(value, (int, float)) and not isinstance(value, bool)
 
+        def point(value):
+            return (isinstance(value, dict) and number(value.get("x")) and number(value.get("y"))
+                    and 0 <= value["x"] <= 1 and 0 <= value["y"] <= 1)
+
+        if data.get("action") == "slide":
+            start, end = data.get("from"), data.get("to")
+            if point(start) and point(end):
+                return {"action": "slide",
+                        "from": {"x": float(start["x"]), "y": float(start["y"])},
+                        "to": {"x": float(end["x"]), "y": float(end["y"])}}
+            return None
         x, y = data.get("x"), data.get("y")
         if number(x) and number(y) and 0 <= x <= 1 and 0 <= y <= 1:
             return {"action": "click", "x": float(x), "y": float(y)}
         return None
 
-    def _click_at(self, service, browser, ref, expected_url, x, y):
-        # The trusted click needs the tab's window frontmost on Safari (and is harmless on Chrome):
+    def _click_at(self, service, browser, ref, expected_url, x, y, to_x=None, to_y=None):
+        # The trusted input needs the tab's window frontmost on Safari (and is harmless on Chrome):
         # activate briefly, dispatch, then restore.
         remember = self._remember_active(service, browser, ref)
         if not self._activate(service, browser, ref, expected_url):
             return False
         try:
-            reply = service.request(browser, "click_at", {"ref": ref, "expected_url": expected_url,
-                                                          "x": x, "y": y}, 5)
+            payload = {"ref": ref, "expected_url": expected_url, "x": x, "y": y}
+            if to_x is not None and to_y is not None:
+                payload["to_x"], payload["to_y"] = to_x, to_y
+            reply = service.request(browser, "click_at", payload, 5)
             return isinstance(reply, dict) and reply.get("status") == "ok"
         except Exception:
             return False

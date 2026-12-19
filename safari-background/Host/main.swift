@@ -117,11 +117,16 @@ func run(_ request: [String: Any], id: String) throws -> [String: Any] {
                   let x = (result["x"] as? NSNumber)?.doubleValue, let y = (result["y"] as? NSNumber)?.doubleValue else {
                 return response("action_unavailable")
             }
+            let toX = (result["to_x"] as? NSNumber)?.doubleValue
+            let toY = (result["to_y"] as? NSNumber)?.doubleValue
+            guard (toX == nil) == (toY == nil) else { return response("action_unavailable") }
             guard workspace.frontmostApplication?.processIdentifier == safariPID else { return response("action_unavailable") }
-            postClick(x: x, y: y)
+            postClick(x: x, y: y, toX: toX, toY: toY)
             var clean = result
             clean.removeValue(forKey: "x")
             clean.removeValue(forKey: "y")
+            clean.removeValue(forKey: "to_x")
+            clean.removeValue(forKey: "to_y")
             return clean
         }
         if foregroundMutation && result["status"] as? String == "ok" &&
@@ -580,12 +585,24 @@ func restoreFrontWindow(binding: FrontBinding, events: FrontWindowEvents, deadli
     return "unconfirmed"
 }
 
-func postClick(x: Double, y: Double) {
+func postClick(x: Double, y: Double, toX: Double? = nil, toY: Double? = nil) {
     let point = CGPoint(x: x, y: y)
     let source = CGEventSource(stateID: .hidSystemState)
     CGEvent(mouseEventSource: source, mouseType: .leftMouseDown, mouseCursorPosition: point, mouseButton: .left)?.post(tap: .cghidEventTap)
     usleep(50_000)
-    CGEvent(mouseEventSource: source, mouseType: .leftMouseUp, mouseCursorPosition: point, mouseButton: .left)?.post(tap: .cghidEventTap)
+    if let toX, let toY {
+        let end = CGPoint(x: toX, y: toY)
+        let steps = 8
+        for i in 1...steps {
+            let t = Double(i) / Double(steps)
+            let step = CGPoint(x: x + (toX - x) * t, y: y + (toY - y) * t)
+            CGEvent(mouseEventSource: source, mouseType: .leftMouseDragged, mouseCursorPosition: step, mouseButton: .left)?.post(tap: .cghidEventTap)
+            usleep(15_000)
+        }
+        CGEvent(mouseEventSource: source, mouseType: .leftMouseUp, mouseCursorPosition: end, mouseButton: .left)?.post(tap: .cghidEventTap)
+    } else {
+        CGEvent(mouseEventSource: source, mouseType: .leftMouseUp, mouseCursorPosition: point, mouseButton: .left)?.post(tap: .cghidEventTap)
+    }
 }
 
 struct RunningProcess: Equatable, Sendable {

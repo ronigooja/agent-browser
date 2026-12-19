@@ -358,10 +358,21 @@ async function guardedClickAt(state, data, expires) {
     const target = { tabId: entry.id };
     await chrome.debugger.attach(target, "1.3");
     try {
-      const point = { x: Math.round(data.x * crop.viewport_width), y: Math.round(data.y * crop.viewport_height),
+      const start = { x: Math.round(data.x * crop.viewport_width), y: Math.round(data.y * crop.viewport_height),
         button: "left", clickCount: 1 };
-      await chrome.debugger.sendCommand(target, "Input.dispatchMouseEvent", { type: "mousePressed", ...point });
-      await chrome.debugger.sendCommand(target, "Input.dispatchMouseEvent", { type: "mouseReleased", ...point });
+      const slide = "to_x" in data && "to_y" in data;
+      const end = slide ? { x: Math.round(data.to_x * crop.viewport_width), y: Math.round(data.to_y * crop.viewport_height) } : start;
+      await chrome.debugger.sendCommand(target, "Input.dispatchMouseEvent", { type: "mousePressed", ...start });
+      if (slide) {
+        const steps = 8;
+        for (let i = 1; i <= steps; i++) {
+          const x = start.x + Math.round((end.x - start.x) * i / steps);
+          const y = start.y + Math.round((end.y - start.y) * i / steps);
+          await chrome.debugger.sendCommand(target, "Input.dispatchMouseEvent",
+            { type: "mouseMoved", x, y, button: "left", buttons: 1 });
+        }
+      }
+      await chrome.debugger.sendCommand(target, "Input.dispatchMouseEvent", { type: "mouseReleased", ...end });
     } finally {
       await chrome.debugger.detach(target);
     }
@@ -750,8 +761,10 @@ function validPayload(operation, data) {
   if (operation === "capture_chunk") return only("image_ref", "offset") && typeof data.image_ref === "string" &&
     data.image_ref.length === 36 && validToken(data.image_ref) && Number.isSafeInteger(data.offset) &&
     data.offset >= 0 && data.offset < captureImageLimit;
-  if (operation === "click_at") return only("ref", "expected_url", "x", "y") && validToken(data.ref) &&
-    !!httpURL(data.expected_url) && [data.x, data.y].every(value => Number.isFinite(value) && value >= 0 && value <= 1);
+  if (operation === "click_at") return only("ref", "expected_url", "x", "y", "to_x", "to_y") && validToken(data.ref) &&
+    !!httpURL(data.expected_url) && [data.x, data.y].every(value => Number.isFinite(value) && value >= 0 && value <= 1) &&
+    ((!("to_x" in data) && !("to_y" in data)) ||
+     ([data.to_x, data.to_y].every(value => Number.isFinite(value) && value >= 0 && value <= 1)));
   if (operation === "page") return only("ref", "expected_url", "kind", "selector", "elementRef", "text", "key", "value", "direction", "pixels", "condition", "offset", "raw", "solving") &&
     (!("solving" in data) || data.solving === true) &&
     validToken(data.ref) && !!httpURL(data.expected_url) && pageKinds.has(data.kind) &&

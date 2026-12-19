@@ -100,8 +100,9 @@ function validPayload(operation, data) {
   if (operation === "capture_chunk") return only("image_ref", "offset") &&
     typeof data.image_ref === "string" && data.image_ref.length === 32 && requestID.test(data.image_ref) &&
     isID(data.offset) && data.offset < imageLimit;
-  if (operation === "click_at") return pinned() && only("ref", "expected_url", "x", "y") &&
-    normalized(data.x) && normalized(data.y);
+  if (operation === "click_at") return pinned() && only("ref", "expected_url", "x", "y", "to_x", "to_y") &&
+    normalized(data.x) && normalized(data.y) &&
+    ((!("to_x" in data) && !("to_y" in data)) || (normalized(data.to_x) && normalized(data.to_y)));
   if (operation === "page") {
     const fields = pageFields.get(data.kind);
     const sizes = {selector: 1000, elementRef: 256, text: 4000, key: 32, value: 1000, direction: 8, condition: 8};
@@ -610,7 +611,15 @@ async function clickAt(data, expires) {
   const x = geometry.screenX + data.x * geometry.innerWidth;
   const y = geometry.screenY + (geometry.outerHeight - geometry.innerHeight) + data.y * geometry.innerHeight;
   if (!Number.isFinite(x) || !Number.isFinite(y)) return {status: "action_unavailable"};
-  return {status: "ok", final_url: expected, x, y};
+  const reply = {status: "ok", final_url: expected, x, y};
+  if ("to_x" in data && "to_y" in data) {
+    const toX = geometry.screenX + data.to_x * geometry.innerWidth;
+    const toY = geometry.screenY + (geometry.outerHeight - geometry.innerHeight) + data.to_y * geometry.innerHeight;
+    if (!Number.isFinite(toX) || !Number.isFinite(toY)) return {status: "action_unavailable"};
+    reply.to_x = toX;
+    reply.to_y = toY;
+  }
+  return reply;
 }
 
 async function find({url, include_private}, expires) {

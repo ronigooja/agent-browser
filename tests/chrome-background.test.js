@@ -233,6 +233,28 @@ test("click_at dispatches trusted input at normalized viewport coordinates", asy
   }
 });
 
+test("click_at slides with a drag between start and end coordinates", async () => {
+  const browser = production();
+  const { tab: { ref } } = await open(browser);
+  browser.probe({ crop: { viewport_width: 1000, viewport_height: 800 } });
+  const payload = { ref, expected_url: browser.url, x: 0.2, y: 0.5, to_x: 0.8, to_y: 0.5 };
+  assert.deepEqual(await browser.request("click_at", payload), { status: "ok", final_url: browser.url });
+  const drags = browser.calls.debugger.filter(call => call.command === "Input.dispatchMouseEvent");
+  assert.equal(drags[0].params.type, "mousePressed");
+  assert.deepEqual({ x: drags[0].params.x, y: drags[0].params.y }, { x: 200, y: 400 });
+  const moves = drags.filter(call => call.params.type === "mouseMoved");
+  assert.equal(moves.length, 8);
+  assert.ok(moves.every(call => call.params.buttons === 1 && call.params.button === "left"));
+  assert.deepEqual({ x: moves.at(-1).params.x, y: moves.at(-1).params.y }, { x: 800, y: 400 });
+  const release = drags.at(-1).params;
+  assert.equal(release.type, "mouseReleased");
+  assert.deepEqual({ x: release.x, y: release.y }, { x: 800, y: 400 });
+  for (const invalid of [{ to_x: 0.8 }, { to_y: 0.5 }, { to_x: -0.1, to_y: 0.5 }, { to_x: 0.8, to_y: "0.5" }]) {
+    const base = { ref, expected_url: browser.url, x: 0.2, y: 0.5 };
+    assert.equal((await browser.request("click_at", { ...base, ...invalid })).status, "invalid_request");
+  }
+});
+
 test("click_at detaches after a debugger failure", async () => {
   const browser = production();
   const { tab: { ref } } = await open(browser);
