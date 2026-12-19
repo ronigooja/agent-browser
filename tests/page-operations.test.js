@@ -33,6 +33,8 @@ test('serialized operation gates before actions', () => {
   p.document.title = 'Attention Required';
   assert.equal(p.run({kind:'click', selector:'#go'}).status, 'verification_required');
   assert.equal(p.node.clicked, undefined);
+  assert.equal(p.run({kind:'click', selector:'#go', solving:'yes'}).status, 'verification_required');
+  assert.equal(p.run({kind:'click', selector:'#go', solving:true}).status, 'ok');
 });
 
 test('scroll reports actual DOM movement, not just successful dispatch', () => {

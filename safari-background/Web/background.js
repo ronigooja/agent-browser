@@ -89,17 +89,20 @@ function validPayload(operation, data) {
     (!("include_private" in data) || data.include_private === true);
   if (operation === "open") return only("url", "window_ref") && !!httpURL(data.url) && ref(data.window_ref);
   if (operation === "front_open" || operation === personalOpenOperation) return only("url") && !!httpURL(data.url);
-  if (operation === "tab") return pinned() && only("ref", "expected_url", "kind", "url") &&
-    ["navigate", "activate", "close"].includes(data.kind) && (data.kind === "navigate" ? !!httpURL(data.url) : !("url" in data));
-  if (operation === "capture") return pinned() && only("ref", "expected_url", "selector") &&
-    (!("selector" in data) || selector(data.selector));
+  const solving = () => !("solving" in data) || data.solving === true;
+  if (operation === "tab") return pinned() && only("ref", "expected_url", "kind", "url", "solving") &&
+    ["navigate", "activate", "close"].includes(data.kind) && (data.kind === "navigate" ? !!httpURL(data.url) : !("url" in data)) &&
+    (!("solving" in data) || (data.solving === true && data.kind === "activate"));
+  if (operation === "capture") return pinned() && only("ref", "expected_url", "selector", "solving") &&
+    (!("selector" in data) || selector(data.selector)) && solving();
   if (operation === "capture_chunk") return only("image_ref", "offset") &&
     typeof data.image_ref === "string" && data.image_ref.length === 32 && requestID.test(data.image_ref) &&
     isID(data.offset) && data.offset < imageLimit;
   if (operation === "page") {
     const fields = pageFields.get(data.kind);
     const sizes = {selector: 1000, elementRef: 256, text: 4000, key: 32, value: 1000, direction: 8, condition: 8};
-    return !!fields && pinned() && only("ref", "expected_url", "kind", ...fields) && !("selector" in data && "elementRef" in data) &&
+    return !!fields && pinned() && only("ref", "expected_url", "kind", "solving", ...fields) && solving() &&
+      !("selector" in data && "elementRef" in data) &&
       Object.entries(sizes).every(([key, max]) => !(key in data) || (typeof data[key] === "string" &&
         data[key].length <= max && !data[key].includes("\0") && (["text", "value"].includes(key) || !!data[key].trim()))) &&
       (!("pixels" in data) || (Number.isSafeInteger(data.pixels) && Math.abs(data.pixels) <= 10000)) &&
@@ -408,7 +411,7 @@ async function listTabs(expires) {
 async function tabOperation(data, expires) {
   const pin = await pinDocument(data, expires);
   if (pin.status) return pin;
-  const gate = await runPage(pin, {kind: "info"});
+  const gate = await runPage(pin, {kind: "info", ...(data.solving === true ? {solving: true} : {})});
   if (gate.status !== "ok") return gate;
   const before = await checkPin(pin);
   if (before.status) return before;
@@ -496,7 +499,8 @@ async function capture(data, expires) {
   if (!captureFocused(pin.tab)) return {status: "action_unavailable"};
   const initialMismatch = stale();
   if (initialMismatch) return initialMismatch;
-  const options = {kind: "capture_geometry", ...(selector === undefined ? {} : {selector})};
+  const options = {kind: "capture_geometry", ...(selector === undefined ? {} : {selector}),
+    ...(data.solving === true ? {solving: true} : {})};
   const gate = await runPage(pin, options);
   const gateMismatch = stale();
   if (gateMismatch) return gateMismatch;

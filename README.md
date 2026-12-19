@@ -25,6 +25,24 @@ Use `setup_extension` with `action: "uninstall"` to dispatch removal and cleanup
 
 Chrome public-background reads can reconnect a verified running, windowless Chrome without sending a URL during recovery. If Quartz cannot distinguish internal surfaces from browser windows, confirmation requires existing macOS Accessibility access; no permission prompt is issued.
 
+## Automatic challenge solving
+
+Optional. When `read_page` meets a human-verification challenge, the server can try to solve it before returning `verification_required`. Configure an OpenAI-compatible vision model in `~/.config/agent-browser/config.json` (override the path with `AGENT_BROWSER_CONFIG`):
+
+```json
+{"ai": {"base_url": "https://api.openai.com/v1", "api_key": "sk-...", "model": "gpt-4o",
+        "max_attempts": 5, "timeout_seconds": 30}}
+```
+
+`base_url`, `api_key` and `model` are required; `max_attempts` (1–20, default 5) and `timeout_seconds` (5–120, default 30) are optional. Without a valid configuration, nothing changes: the read stops at `verification_required`.
+
+The read script reports the challenge type (`turnstile`, `recaptcha`, `hcaptcha`, `cloudflare-interactive` or `attention`) in the `challenge` field. The solver in [`ai_solver.py`](ai_solver.py) then:
+
+1. For `turnstile`, clicks the checkbox directly without the model (following Scrapling's Cloudflare solver), then rechecks the page.
+2. Otherwise, or if that fails, briefly activates the tab, captures it, restores the previously active tab, sends the screenshot and an element snapshot to the model, and performs the returned `click`, `fill` or `press` action. It repeats until the page reads normally, the model returns `unsolvable`, or `max_attempts` runs out.
+
+If it does not succeed, the read returns `verification_required` as before. Activation can briefly show the tab. Chrome capture still requires **Screenshot access** in the extension popup. Solver page operations carry `solving: true`, which is the only way a page operation runs on a challenge page. Synthetic DOM clicks cannot satisfy challenges that require trusted input, so some challenges still need the user.
+
 ## Tools
 
 Chrome requests share one bounded passive reconnect attempt per tool call. Waiting does not launch Chrome, create windows or tabs, or activate the browser. After a transport interruption, eligible reads may retry once with the original target guards; writes that may have been sent and capture transfer chunks are never replayed. Setup status checks, tab lists, and requests that do not use an existing tab reference may also send the URL-free windowless wake probe. On EOF after a tab close or owned-tab cleanup was sent, the bridge may use that probe and one fresh window snapshot to confirm zero windows in the same verified profile, with at most five seconds for confirmation. No old tab reference is sent during confirmation or rebound to a replacement tab.
@@ -35,7 +53,7 @@ Safari has an explicit `setup_extension` action, `front_open_restore`, for a neu
 
 For a new public-background read or `browser_tabs(open_background)` in windowless Safari Personal, the tool opens the requested page directly in a new window. Safari and the page may briefly be visible; there is no placeholder or separate confirmation prompt. The tool verifies the opened tab and that the original app retained or regained focus before reading or granting a `tab_ref` for an exact address match. The active tab stays open and does not receive an automatic cleanup token. If the tool cannot verify the outcome, inspect Safari; it will not open another tab or retry automatically.
 
-- `read_page`: use `public_background` for public pages, `existing_tab` to prohibit opening tabs, or `session_tab` for login-dependent reads. In `session_tab`, show the candidate to the user and pass `candidate_token` only after they confirm the tab and profile. Never open a missing session tab for them. Stop at human verification and retry only after the user completes it.
+- `read_page`: use `public_background` for public pages, `existing_tab` to prohibit opening tabs, or `session_tab` for login-dependent reads. In `session_tab`, show the candidate to the user and pass `candidate_token` only after they confirm the tab and profile. Never open a missing session tab for them. If `verification_required` is returned (including after a failed [automatic attempt](#automatic-challenge-solving)), stop and retry only after the user completes it.
 - Initial tab matching defaults to `exact`. Use `allow_added_query` only when the task permits new query keys. Retry the original request with its `resume_token` when returned; do not switch to another tab. Use `wait_for_selector` for a specific visible readiness signal, independently of the extraction `selector`.
 - To keep `read_page` output small, scope the text with `selector` and enable `include_links` only when needed. `max_chars` optionally caps returned text at 1–12,000 UTF-16 code units (default 12,000), without changing links or titles. Check `truncated` for omitted content.
 - `browser_tabs`: list normal HTTP(S) tabs in the connected profile, then `confirm` an existing tab only after the user identifies the tab and profile. Use the resulting `tab_ref` for page operations or specified-tab navigation. A freshly created tab can get a `tab_ref` directly; a reused tab still needs confirmation. `open_background` never falls back to `open_foreground`. Foreground open, activation and closing an existing tab are explicit operations.

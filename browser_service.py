@@ -5,6 +5,7 @@ from threading import Lock
 import secrets
 import time
 
+from ai_solver import AISolver
 from browser_policy import (BROWSERS, MODES, POLICIES, QUERY_RETRY, READ_TEXT_LIMIT, clipped, page_output,
                              result, sanitized_url, token_valid, url_key, url_mismatch, with_root_path)
 
@@ -224,11 +225,12 @@ class Owned:
 
 
 class BrowserService:
-    def __init__(self, backends, clock=time.monotonic, sleep=time.sleep):
+    def __init__(self, backends, clock=time.monotonic, sleep=time.sleep, ai_solver=None):
         self.backends, self.clock, self.sleep = backends, clock, sleep
         self.candidates = Capabilities(clock, 300, 256)
         self.owned = Capabilities(clock, 3600, 256)
         self.resumes = Capabilities(clock, 3600, 256)
+        self.ai_solver = ai_solver if ai_solver is not None else AISolver(clock, sleep)
 
     def request(self, browser, operation, payload=None, timeout=REQUEST_TIMEOUT, *, before_wake=False,
                 reconcile_open=False):
@@ -639,6 +641,10 @@ class BrowserService:
                 # A timed-out recheck does not invalidate the last verified challenge.
                 status, interval = "passive_challenge", 1
             elif status in PAGE_MESSAGES:
+                if status == "verification_required":
+                    solved = self.ai_solver.resolve(self, browser, tab.ref, payload["expected_url"], page.get("challenge"))
+                    if solved is not None:
+                        return solved
                 return result(status, browser, PAGE_MESSAGES[status], **address_fields)
             else:
                 return blocker(browser, page)

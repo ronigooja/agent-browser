@@ -393,7 +393,8 @@ async function guardedCapture(state, data, expires) {
     try {
       results = await chrome.scripting.executeScript({ target: { tabId: entry.id, documentIds: [frame.documentId] },
         world: "ISOLATED", func: agentBrowserPageOperation,
-        args: [{ kind: "capture_geometry", expectedURL: expected, ...(data.selector === undefined ? {} : { selector: data.selector }) }] });
+        args: [{ kind: "capture_geometry", expectedURL: expected, ...(data.selector === undefined ? {} : { selector: data.selector }),
+          ...(data.solving === true ? { solving: true } : {}) }] });
     } catch (_) { return unavailable; }
     if (stale()) return changed();
     if (expired()) return { status: "timeout" };
@@ -450,7 +451,8 @@ async function tabOperation(state, data, expires) {
   const entry = state.tab(data.ref);
   const navigation = entry?.navigation;
   const beforeFrame = entry && await topDocument(entry.id);
-  const guard = await guardedPage(state, { ref: data.ref, expected_url: expected, kind: "info" }, expires);
+  const guard = await guardedPage(state, { ref: data.ref, expected_url: expected, kind: "info",
+    ...(data.solving === true ? { solving: true } : {}) }, expires);
   if (guard.status !== "ok") return guard;
   const tab = await currentTab(state, entry);
   const mismatch = boundary(tab, expected);
@@ -701,18 +703,21 @@ function validPayload(operation, data) {
   if (operation === "list") return only();
   if (operation === "window_snapshot") return only();
   if (operation === "uninstall") return only();
-  if (operation === "capture") return only("ref", "expected_url", "selector") && validToken(data.ref) &&
-    httpURL(data.expected_url)?.href.length <= 4096 && (!("selector" in data) || selector(data.selector));
+  if (operation === "capture") return only("ref", "expected_url", "selector", "solving") && validToken(data.ref) &&
+    httpURL(data.expected_url)?.href.length <= 4096 && (!("selector" in data) || selector(data.selector)) &&
+    (!("solving" in data) || data.solving === true);
   if (operation === "capture_chunk") return only("image_ref", "offset") && typeof data.image_ref === "string" &&
     data.image_ref.length === 36 && validToken(data.image_ref) && Number.isSafeInteger(data.offset) &&
     data.offset >= 0 && data.offset < captureImageLimit;
-  if (operation === "page") return only("ref", "expected_url", "kind", "selector", "elementRef", "text", "key", "value", "direction", "pixels", "condition", "offset", "raw") &&
+  if (operation === "page") return only("ref", "expected_url", "kind", "selector", "elementRef", "text", "key", "value", "direction", "pixels", "condition", "offset", "raw", "solving") &&
+    (!("solving" in data) || data.solving === true) &&
     validToken(data.ref) && !!httpURL(data.expected_url) && pageKinds.has(data.kind) &&
     ["selector", "elementRef", "text", "key", "value", "direction", "condition"].every(key => !(key in data) || (typeof data[key] === "string" && data[key].length <= 10000)) &&
     ["pixels", "offset"].every(key => !(key in data) || Number.isSafeInteger(data[key])) &&
     (!("raw" in data) || typeof data.raw === "boolean");
-  if (operation === "tab") return only("ref", "expected_url", "kind", "url") && validToken(data.ref) && !!httpURL(data.expected_url) &&
-    ["navigate", "activate", "close"].includes(data.kind) && (data.kind === "navigate" ? !!httpURL(data.url) : !("url" in data));
+  if (operation === "tab") return only("ref", "expected_url", "kind", "url", "solving") && validToken(data.ref) && !!httpURL(data.expected_url) &&
+    ["navigate", "activate", "close"].includes(data.kind) && (data.kind === "navigate" ? !!httpURL(data.url) : !("url" in data)) &&
+    (!("solving" in data) || (data.solving === true && data.kind === "activate"));
   if (operation === "find" || operation === "front_open") return only("url") && !!httpURL(data.url);
   if (operation === "open") return only("url", "window_ref") && !!httpURL(data.url) &&
     Object.hasOwn(data, "window_ref") && (data.window_ref === null || (typeof data.window_ref === "string" && data.window_ref.length > 0 && data.window_ref.length <= 128));

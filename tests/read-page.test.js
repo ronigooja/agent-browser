@@ -12,7 +12,7 @@ function element(options = {}) {
     closest() { return this.hidden ? this : null; },
     getBoundingClientRect() { return { width: 10, height: 10 }; },
     getAttribute(name) { return this.attributes?.[name] ?? null; },
-    matches(selector) { return selector === 'a[href]' && this.tagName === 'A'; },
+    matches(selector) { return (selector === 'a[href]' && this.tagName === 'A') || (selector.startsWith('.') && (this.className || '').split(/\s+/).includes(selector.slice(1))); },
     querySelector() { return null; },
     querySelectorAll(selector) { return selector === 'a[href]' ? (this.anchors || []) : []; },
   };
@@ -32,13 +32,14 @@ function probe(options = {}) {
     querySelectorAll(selector) {
       calls.push(selector);
       if (selector === options.badSelector) throw new SyntaxError();
-      if (selector.startsWith('iframe[src]')) return options.widgets || [];
+      if (selector.startsWith('iframe[src]') || ['.g-recaptcha', '.cf-turnstile', '.h-captcha'].includes(selector)) return options.widgets || [];
       return options.all?.[selector] || [];
     },
   };
   const context = { document, location: loc, URL, getComputedStyle: e => ({
     visibility: 'visible', display: 'block', opacity: '1', ...e.style,
   }) };
+  context.window = {}; context.window.top = context.window;
   // The function's source is evaluated as a classic script in a fresh realm,
   // proving it does not rely on its CommonJS module or surrounding closure.
   const isolated = vm.runInNewContext(`(${readPage.toString()})`, context);
@@ -72,8 +73,23 @@ test('challenge and login blockers precede extraction', () => {
   const args = { expectedURL: 'https://example.com/' };
   assert.equal(probe({ title: 'Attention Required', body }).run(args).status, 'verification_required');
   assert.equal(probe({ title: 'Just a moment...', body }).run(args).status, 'passive_challenge');
-  assert.equal(probe({ widgets: [element({ tagName: 'DIV' })], body }).run(args).status, 'verification_required');
+  assert.equal(probe({ widgets: [element({ className: 'cf-turnstile' })], body }).run(args).status, 'verification_required');
   assert.equal(probe({ url: 'https://example.com/login', body }).run({ expectedURL: 'https://example.com/login' }).status, 'login_required');
+});
+
+test('challenge types and result shapes', () => {
+  const args = { expectedURL: 'https://example.com/' };
+  assert.deepEqual(probe({ title: 'Attention Required' }).run(args), { status: 'verification_required', challenge: 'attention' });
+  for (const [className, challenge] of [['cf-turnstile', 'turnstile'], ['g-recaptcha', 'recaptcha'], ['h-captcha', 'hcaptcha']]) {
+    assert.deepEqual(probe({ widgets: [element({ className })] }).run(args), { status: 'verification_required', challenge });
+  }
+  for (const [src, challenge] of [['https://challenges.cloudflare.com/x', 'turnstile'], ['https://google.com/recaptcha/x', 'recaptcha'], ['https://recaptcha.net/x', 'recaptcha'], ['https://hcaptcha.com/x', 'hcaptcha']]) {
+    assert.deepEqual(probe({ widgets: [element({ tagName: 'IFRAME', attributes: { src } })] }).run(args), { status: 'verification_required', challenge });
+  }
+  const selectors = { '#challenge-running, #cf-challenge-running': element() };
+  assert.deepEqual(probe({ title: 'Just a moment...', selectors }).run({ ...args, kind: 'info' }), { status: 'verification_required', final_url: args.expectedURL, challenge: 'cloudflare-interactive' });
+  assert.deepEqual(probe({ title: 'Just a moment...' }).run(args), { status: 'passive_challenge' });
+  assert.deepEqual(probe({ title: 'Just a moment...' }).run({ ...args, kind: 'info' }), { status: 'passive_challenge', final_url: args.expectedURL });
 });
 
 test('selector, wait selector and links use the received arguments', () => {

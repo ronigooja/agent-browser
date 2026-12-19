@@ -1,5 +1,8 @@
+import os
 import unittest
 from unittest.mock import patch
+
+os.environ["AGENT_BROWSER_CONFIG"] = "/nonexistent/agent-browser-test-config.json"
 
 from browser_operations import BrowserOperations
 from browser_service import INFERRED_OPEN_NOTE, REQUEST_TIMEOUT, UNCONFIRMED_OPEN_ADVICE, BrowserService

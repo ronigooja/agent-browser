@@ -1,7 +1,11 @@
 from contextlib import contextmanager, redirect_stderr, redirect_stdout
 import io
 import json
+import os
 from pathlib import Path
+
+# Keep tests independent of a locally configured AI model.
+os.environ["AGENT_BROWSER_CONFIG"] = "/nonexistent/agent-browser-test-config.json"
 from queue import Queue
 import sys
 import tempfile
@@ -741,6 +745,29 @@ class ServerTest(unittest.TestCase):
         self.assertNotIn("close", [call[0] for call in self.chrome.calls])
         self.chrome.tabs.append(tab("other-ref"))
         self.assertEqual(self.read(resume_token=output["resume_token"])["status"], "ok")
+
+    def test_configured_ai_solver_resolves_verification(self):
+        class Solver:
+            def __init__(self, answer):
+                self.answer, self.calls = answer, []
+
+            def resolve(self, service, browser, ref, expected_url, challenge):
+                self.calls.append((browser, ref, expected_url, challenge))
+                return self.answer
+
+        solved = {"status": "ok", "browser": "chrome", "text": "solved", "title": "T", "final_url": URL, "truncated": False}
+        self.service.ai_solver = Solver(solved)
+        self.chrome.created()
+        self.chrome.pages = [{"status": "verification_required", "challenge": "turnstile"}]
+        output = self.read()
+        self.assertEqual(output["status"], "ok")
+        self.assertEqual(output["text"], "solved")
+        self.assertEqual(self.service.ai_solver.calls[0][3], "turnstile")
+
+        self.service.ai_solver = Solver(None)
+        self.chrome.pages = [{"status": "verification_required", "challenge": "recaptcha"}]
+        self.assertEqual(self.read(mode="existing_tab")["status"], "verification_required")
+        self.assertEqual(len(self.service.ai_solver.calls), 1)
 
     def test_no_ownership_passes_no_token(self):
         self.chrome.created(ownership=None)

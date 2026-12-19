@@ -12,14 +12,24 @@ function readPage(options) {
       return s.display !== "none" && s.visibility !== "hidden" && s.visibility !== "collapse" && Number(s.opacity) !== 0 && r.width > 0 && r.height > 0;
     }
     const title = document.title.trim();
-    if (/attention required/i.test(title)) return "needs-human";
+    if (/attention required/i.test(title)) return "attention";
     const widgets = document.querySelectorAll("iframe[src], .g-recaptcha, .cf-turnstile, .h-captcha");
     for (let i = 0; i < widgets.length; i++) {
       const e = widgets[i];
       if (!visible(e)) continue;
-      if (e.tagName !== "IFRAME" || /challenges\.cloudflare\.com|google\.com\/recaptcha|recaptcha\.net|hcaptcha\.com/i.test(e.getAttribute("src") || "")) return "needs-human";
+      if (e.tagName === "IFRAME") {
+        const src = e.getAttribute("src") || "";
+        if (/challenges\.cloudflare\.com/i.test(src)) return "turnstile";
+        if (/google\.com\/recaptcha|recaptcha\.net/i.test(src)) return "recaptcha";
+        if (/hcaptcha\.com/i.test(src)) return "hcaptcha";
+      } else {
+        if (e.matches(".cf-turnstile")) return "turnstile";
+        if (e.matches(".g-recaptcha")) return "recaptcha";
+        if (e.matches(".h-captcha")) return "hcaptcha";
+      }
     }
-    if (/^just a moment(?:\.\.\.|…)?$/i.test(title) || document.querySelector("#challenge-running, #cf-challenge-running") || (document.querySelector(".main-wrapper") && document.querySelector("[id^=cf-], [class*=cf-]"))) return "cloudflare-passive";
+    if (document.querySelector("#challenge-running, #cf-challenge-running") || (document.querySelector(".main-wrapper") && document.querySelector("[id^=cf-], [class*=cf-]"))) return "cloudflare-interactive";
+    if (/^just a moment(?:\.\.\.|…)?$/i.test(title)) return "cloudflare-passive";
     return "none";
   }
   function loginGate(body) {
@@ -71,8 +81,9 @@ function readPage(options) {
 
   if (location.href !== expectedURL || (kind && window !== window.top)) return kind ? {status:'target_changed', final_url:location.href} : {status:'target_changed', document_url:location.href};
   const challenge = challengeState();
-  if (challenge === 'needs-human') return kind ? {status:'verification_required', final_url:location.href} : {status:'verification_required'};
   if (challenge === 'cloudflare-passive') return kind ? {status:'passive_challenge', final_url:location.href} : {status:'passive_challenge'};
+  // The challenge solver operates on the challenge page itself; only it sets `solving`.
+  if (challenge !== 'none' && !(kind && options.solving === true)) return kind ? {status:'verification_required', final_url:location.href, challenge} : {status:'verification_required', challenge};
   function visible(e) {
     const s = getComputedStyle(e), r = e.getBoundingClientRect();
     if (s.visibility !== 'visible' || r.width <= 0 || r.height <= 0 || e.closest('[hidden],[aria-hidden="true"]')) return false;
