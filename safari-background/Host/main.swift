@@ -46,7 +46,8 @@ func run(_ request: [String: Any], id: String) throws -> [String: Any] {
     if frontWindow { return runFrontWindow(id: id, operation: operation, payload: payload, profile: profile, browser: browser,
                                            expires: expires, deadline: deadline, trace: traceFront) }
     let kind = payload["kind"] as? String ?? ""
-    let mutation = qualification || operation == "open" || operation == "close" || operation == "tab" || operation == "front_open" || operation == "run_background_js" ||
+    let clickAt = operation == "click_at"
+    let mutation = qualification || operation == "open" || operation == "close" || operation == "tab" || operation == "front_open" || operation == "run_background_js" || clickAt ||
         (operation == "page" && IPC.pageMutations.contains(kind))
     let backgroundMutation = operation == "open" || operation == "close" || (operation == "tab" && kind == "navigate")
     let foregroundMutation = operation == "front_open" || (operation == "tab" && kind == "activate")
@@ -110,6 +111,18 @@ func run(_ request: [String: Any], id: String) throws -> [String: Any] {
         if capture && result["status"] as? String == "ok" &&
             (focus.observed || workspace.frontmostApplication?.processIdentifier != safariPID) {
             return response("target_changed")
+        }
+        if clickAt {
+            guard result["status"] as? String == "ok",
+                  let x = (result["x"] as? NSNumber)?.doubleValue, let y = (result["y"] as? NSNumber)?.doubleValue else {
+                return response("action_unavailable")
+            }
+            guard workspace.frontmostApplication?.processIdentifier == safariPID else { return response("action_unavailable") }
+            postClick(x: x, y: y)
+            var clean = result
+            clean.removeValue(forKey: "x")
+            clean.removeValue(forKey: "y")
+            return clean
         }
         if foregroundMutation && result["status"] as? String == "ok" &&
            workspace.frontmostApplication?.processIdentifier != safariPID {
@@ -203,7 +216,7 @@ func run(_ request: [String: Any], id: String) throws -> [String: Any] {
                     leaseExpiry = expires
                 }
                 if mutation && instance == nil { return response(operation == "close" ? "cleanup_instance_changed" : "disconnected") }
-                if mutation, let instance, ["close", "tab", "page"].contains(operation) {
+                if mutation, let instance, ["close", "tab", "page", "click_at"].contains(operation) {
                     let ref = payload["ref"] as? String ?? ""
                     guard ref.lowercased().hasPrefix(instance.uuidString.lowercased() + ".") else {
                         if operation == "close" { return response("cleanup_instance_changed") }
@@ -565,6 +578,14 @@ func restoreFrontWindow(binding: FrontBinding, events: FrontWindowEvents, deadli
         RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.01))
     } while ProcessInfo.processInfo.systemUptime < observeUntil && IPC.now < expires
     return "unconfirmed"
+}
+
+func postClick(x: Double, y: Double) {
+    let point = CGPoint(x: x, y: y)
+    let source = CGEventSource(stateID: .hidSystemState)
+    CGEvent(mouseEventSource: source, mouseType: .leftMouseDown, mouseCursorPosition: point, mouseButton: .left)?.post(tap: .cghidEventTap)
+    usleep(50_000)
+    CGEvent(mouseEventSource: source, mouseType: .leftMouseUp, mouseCursorPosition: point, mouseButton: .left)?.post(tap: .cghidEventTap)
 }
 
 struct RunningProcess: Equatable, Sendable {

@@ -15,7 +15,7 @@ LIMIT = 65536
 VERSION = 5
 MAX_TIMEOUT = 300
 OPERATIONS = {"status", "find", "window_snapshot", "open", "read", "close", "list", "page", "tab", "front_open", "capture", "capture_chunk",
-              "qualify_window", "qualify_window_diagnose", "front_open_restore", "personal_open_target_restore", "run_background_js"}
+              "qualify_window", "qualify_window_diagnose", "front_open_restore", "personal_open_target_restore", "run_background_js", "click_at"}
 PAGE_MUTATIONS = ("click", "scroll", "fill", "select", "press", "submit")
 QUALIFICATION_BLOCK_REASONS = frozenset((
     "arm_missing_or_invalid", "safari_not_running", "foreground_unverified", "screen_capture_unavailable",
@@ -86,7 +86,7 @@ def request(operation, payload, timeout, *, trace_front_window=False):
     expires = math.ceil((time.time() + timeout) * 1000)
     uncertain = ("safari_window_unconfirmed" if front_window else "unconfirmed" if qualification else
                  "open_unconfirmed" if operation == "open" else "cleanup_unconfirmed" if operation == "close"
-                  else "action_unconfirmed" if operation in ("tab", "front_open", "run_background_js") or (
+                  else "action_unconfirmed" if operation in ("tab", "front_open", "run_background_js", "click_at") or (
                      operation == "page" and payload.get("kind") in PAGE_MUTATIONS) else None)
     try:
         frame.update(v=VERSION, id=message_id, operation=operation, payload=payload, expires=expires)

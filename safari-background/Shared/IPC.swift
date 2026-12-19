@@ -9,7 +9,7 @@ enum IPC {
     static let limit = 65_536
     static let stateLimit = 262_144
     static let personalOpenOperation = "personal_open_target_restore"
-    static let operations: Set<String> = ["status", "find", "window_snapshot", "open", "read", "close", "list", "page", "tab", "front_open", "front_open_restore", personalOpenOperation, "capture", "capture_chunk", "qualify_window", "qualify_window_diagnose", "run_background_js"]
+    static let operations: Set<String> = ["status", "find", "window_snapshot", "open", "read", "close", "list", "page", "tab", "front_open", "front_open_restore", personalOpenOperation, "capture", "capture_chunk", "qualify_window", "qualify_window_diagnose", "run_background_js", "click_at"]
     static let frontWindowVersion: Int64 = 4
     static let qualificationLifetime: Int64 = 120_000
     // Internal mailbox discriminator, never accepted as a Safari-supplied profile ID.

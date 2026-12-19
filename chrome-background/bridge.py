@@ -28,7 +28,7 @@ INSTALL = Path.home() / "Library/Application Support/agent-browser/chrome-backgr
 LIMIT = 65536
 PROTOCOL = 5
 ICONS = tuple(f"icon-{size}.png" for size in (16, 32, 48, 128))
-OPERATIONS = {"status", "find", "window_snapshot", "open", "read", "close", "list", "page", "tab", "front_open", "capture", "capture_chunk", "uninstall"}
+OPERATIONS = {"status", "find", "window_snapshot", "open", "read", "close", "list", "page", "tab", "front_open", "capture", "capture_chunk", "uninstall", "click_at"}
 WAKE_WAIT = 2
 WAKE_POLL = 0.05
 RECONNECT_WAIT = 32  # The extension schedules its native reconnect after 30 seconds.
@@ -111,7 +111,7 @@ def native_request(message):
 def response_too_large(request):
     operation = request.get("operation")
     status = ("open_unconfirmed" if operation in ("open", "front_open") else
-              "action_unconfirmed" if operation in ("page", "tab") else
+              "action_unconfirmed" if operation in ("page", "tab", "click_at") else
               "uninstall_unverified" if operation == "uninstall" else
               "cleanup_unconfirmed" if operation == "close" else "response_too_large")
     return {"v": PROTOCOL, "id": request.get("id"), "status": status}
@@ -400,7 +400,7 @@ def request_with_recovery(operation, payload, timeout, *, scoped=True, wait=True
             return {"status": "cleanup_unconfirmed"}
         if operation in ("open", "front_open") and dispatched:
             return {"status": "open_unconfirmed"}
-        if operation in ("page", "tab") and dispatched and not replayable:
+        if operation in ("page", "tab", "click_at") and dispatched and not replayable:
             return {"status": "action_unconfirmed"}
         if operation == "uninstall" and dispatched:
             return {"status": "uninstall_unverified"}

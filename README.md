@@ -31,17 +31,18 @@ Optional. When `read_page` meets a human-verification challenge, the server can 
 
 ```json
 {"ai": {"base_url": "https://api.openai.com/v1", "api_key": "sk-...", "model": "gpt-4o",
-        "max_attempts": 5, "timeout_seconds": 30}}
+        "fallback_models": [], "max_attempts": 5, "timeout_seconds": 30}}
 ```
 
-`base_url`, `api_key` and `model` are required; `max_attempts` (1–20, default 5) and `timeout_seconds` (5–120, default 30) are optional. Without a valid configuration, nothing changes: the read stops at `verification_required`.
+`base_url`, `api_key` and `model` are required. Use `api_key_file` instead of `api_key` to read the key from a file. `fallback_models` lists extra models tried in order when a model fails or returns no usable answer; `max_attempts` (1–20, default 5) and `timeout_seconds` (5–120, default 30) are optional. Without a valid configuration, nothing changes: the read stops at `verification_required`.
 
-The read script reports the challenge type (`turnstile`, `recaptcha`, `hcaptcha`, `cloudflare-interactive` or `attention`) in the `challenge` field. The solver in [`ai_solver.py`](ai_solver.py) then:
+The read script reports the challenge type (`turnstile`, `recaptcha`, `hcaptcha`, `cloudflare-interactive` or `attention`) in the `challenge` field. The solver in [`ai_solver.py`](ai_solver.py) then repeats, up to `max_attempts`:
 
-1. For `turnstile`, clicks the checkbox directly without the model (following Scrapling's Cloudflare solver), then rechecks the page.
-2. Otherwise, or if that fails, briefly activates the tab, captures it, restores the previously active tab, sends the screenshot and an element snapshot to the model, and performs the returned `click`, `fill` or `press` action. It repeats until the page reads normally, the model returns `unsolvable`, or `max_attempts` runs out.
+1. Briefly activates the tab, captures the viewport, and restores the previously active tab.
+2. Sends the screenshot to the model, which replies with normalized viewport coordinates `{"x":0.5,"y":0.5}` (or `{"action":"unsolvable"}`).
+3. Performs a trusted click at that point via the `click_at` operation — Chrome dispatches it through `chrome.debugger` (`Input.dispatchMouseEvent`), Safari posts a `CGEvent` from the signed native host — then re-reads the page.
 
-If it does not succeed, the read returns `verification_required` as before. Activation can briefly show the tab. Chrome capture still requires **Screenshot access** in the extension popup. Solver page operations carry `solving: true`, which is the only way a page operation runs on a challenge page. Synthetic DOM clicks cannot satisfy challenges that require trusted input, so some challenges still need the user.
+If it does not succeed, the read returns `verification_required` as before. Activation briefly shows the tab. Chrome capture still requires **Screenshot access** in the extension popup, and the `debugger` permission shows Chrome's "controlled by automated test software" notice while a click is dispatched. Safari's trusted click requires Safari frontmost and a signed, Accessibility-authorized host.
 
 ## Tools
 

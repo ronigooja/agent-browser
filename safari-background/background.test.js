@@ -146,10 +146,12 @@ async function harness({windows = [], grant = true, privateAccess = false, ignor
       scripts++;
       if (target.documentIds[0] !== frameId && !ignoreDocumentTarget) return [];
       const currentFrame = frameId;
-      const result = func.name === "noDataMarker" ? true : args?.[0].kind ?
-        (pageResult?.(args[0]) ?? {status: "ok", final_url: args[0].expectedURL,
-           ...(args[0].kind === "capture_geometry" ? {crop: viewportCrop} : {})}) :
-        readResult?.(args[0]) ?? {status: "ok", final_url: args?.[0]?.expectedURL ?? url, text: "fixture"};
+      const result = func.name === "noDataMarker" ? true :
+        func.name === "windowGeometry" ? {screenX: 100, screenY: 50, outerHeight: 900, innerHeight: 800, innerWidth: 1000} :
+        args?.[0].kind ?
+          (pageResult?.(args[0]) ?? {status: "ok", final_url: args[0].expectedURL,
+             ...(args[0].kind === "capture_geometry" ? {crop: viewportCrop} : {})}) :
+          readResult?.(args[0]) ?? {status: "ok", final_url: args?.[0]?.expectedURL ?? url, text: "fixture"};
       if (operationChangedDocument && args?.[0].kind) {
         frameId = randomUUID();
         onCommitted.fire({tabId: target.tabId, frameId: 0});
@@ -1038,6 +1040,17 @@ test("passes only bounded declarative page operations to the packaged probe", as
     assert.equal(received.kind, kind);
     for (const [key, value] of Object.entries(fields)) assert.equal(received[key], value);
   }
+});
+
+test("click_at maps normalized coordinates to absolute screen points", async () => {
+  const browser = await harness({windows: windowWithTab()});
+  const ref = (await browser.call("list", {})).tabs[0].ref;
+  assert.equal((await browser.call("click_at", {ref, expected_url: url, x: 1.5, y: 0.5})).status, "invalid_request");
+  assert.equal((await browser.call("click_at", {ref, expected_url: url, x: 0.5, y: "0.5"})).status, "invalid_request");
+  const result = await browser.call("click_at", {ref, expected_url: url, x: 0.5, y: 0.25});
+  assert.equal(result.status, "ok");
+  assert.equal(result.x, 100 + 0.5 * 1000);
+  assert.equal(result.y, 50 + (900 - 800) + 0.25 * 800);
 });
 
 test("discards a replaced document's result, and does not claim a mutation failed", async () => {

@@ -18,7 +18,7 @@ function production(initialTabs = [{ id: 1, url: "https://other.test/" }]) {
   }]));
   const events = {};
   const listener = name => ({ addListener(fn) { events[name] = fn; } });
-  const calls = { create: [], remove: [], execute: [], snapshot: [], capture: [], grant: [], uninstall: [], update: [] };
+  const calls = { create: [], remove: [], execute: [], snapshot: [], capture: [], grant: [], uninstall: [], update: [], debugger: [] };
   let receive, disconnect, reply;
   let frame = { frameId: 0, documentId: "document-one", documentLifecycle: "active", errorOccurred: false, url };
   let probe = { status: "ok", final_url: url, text: "Visible text", title: "Example" };
@@ -145,6 +145,14 @@ function production(initialTabs = [{ id: 1, url: "https://other.test/" }]) {
       onHistoryStateUpdated: { addListener(fn) { events.history = fn; } },
       onCommitted: { addListener(fn) { events.committed = fn; } },
     },
+    debugger: {
+      attach: async (target, version) => { calls.debugger.push({ method: "attach", target: { ...target }, version }); },
+      sendCommand: async (target, command, params) => {
+        calls.debugger.push({ method: "sendCommand", target: { ...target }, command, params: { ...params } });
+        await hooks.debuggerCommand?.(params);
+      },
+      detach: async target => { calls.debugger.push({ method: "detach", target: { ...target } }); },
+    },
     scripting: {
       executeScript: async ({ func, ...options }) => {
         assert.ok(func === context.readPage || func === context.agentBrowserPageOperation);
@@ -203,6 +211,34 @@ test("setup and page operations refuse missing all-site access without opening a
   assert.deepEqual(browser.calls.create, []);
   browser.setAllSites(true);
   assert.equal((await browser.request("status")).status, "ok");
+});
+
+test("click_at dispatches trusted input at normalized viewport coordinates", async () => {
+  const browser = production();
+  const { tab: { ref } } = await open(browser);
+  browser.probe({ crop: { viewport_width: 1000, viewport_height: 800 } });
+  const payload = { ref, expected_url: browser.url, x: 0.5, y: 0.5 };
+  assert.deepEqual(await browser.request("click_at", payload), { status: "ok", final_url: browser.url });
+  assert.deepEqual(browser.calls.execute.at(-1).args, [{ kind: "capture_geometry", expectedURL: browser.url, solving: true }]);
+  assert.deepEqual(browser.calls.debugger, [
+    { method: "attach", target: { tabId: 42 }, version: "1.3" },
+    { method: "sendCommand", target: { tabId: 42 }, command: "Input.dispatchMouseEvent",
+      params: { type: "mousePressed", x: 500, y: 400, button: "left", clickCount: 1 } },
+    { method: "sendCommand", target: { tabId: 42 }, command: "Input.dispatchMouseEvent",
+      params: { type: "mouseReleased", x: 500, y: 400, button: "left", clickCount: 1 } },
+    { method: "detach", target: { tabId: 42 } },
+  ]);
+  for (const invalid of [{ x: -0.1 }, { y: 1.1 }, { x: NaN }, { x: "0.5" }, { solving: true }]) {
+    assert.equal((await browser.request("click_at", { ...payload, ...invalid })).status, "invalid_request");
+  }
+});
+
+test("click_at detaches after a debugger failure", async () => {
+  const browser = production();
+  const { tab: { ref } } = await open(browser);
+  browser.hooks.debuggerCommand = () => { throw Error("dispatch failed"); };
+  assert.equal((await browser.request("click_at", { ref, expected_url: browser.url, x: 0, y: 1 })).status, "action_unavailable");
+  assert.equal(browser.calls.debugger.at(-1).method, "detach");
 });
 
 async function open(browser) {

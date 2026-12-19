@@ -329,6 +329,47 @@ async function guardedPage(state, data, expires) {
   return { ...result, final_url: expected };
 }
 
+async function guardedClickAt(state, data, expires) {
+  const unavailable = { status: "action_unavailable" };
+  const expected = httpURL(data.expected_url).href;
+  const entry = state.tab(data.ref);
+  const navigation = entry?.navigation;
+  try {
+    if (boundary(await currentTab(state, entry), expected)) return unavailable;
+    const frame = await topDocument(entry.id);
+    const pinned = async () => {
+      const mismatch = boundary(await currentTab(state, entry), expected);
+      const current = await topDocument(entry.id);
+      return !mismatch && state.active() && state.tab(data.ref) === entry && entry.navigation === navigation &&
+        activeDocument(current, expected) && current.documentId === frame.documentId && Date.now() < expires;
+    };
+    if (!activeDocument(frame, expected) || !state.active() || state.tab(data.ref) !== entry ||
+        entry.navigation !== navigation) return unavailable;
+    if (Date.now() >= expires) return { status: "timeout" };
+    delete entry.ownership;
+    const results = await chrome.scripting.executeScript({ target: { tabId: entry.id, documentIds: [frame.documentId] },
+      world: "ISOLATED", func: agentBrowserPageOperation,
+      args: [{ kind: "capture_geometry", expectedURL: expected, solving: true }] });
+    const crop = results?.[0]?.result?.crop;
+    if (results?.length !== 1 || results[0].frameId !== 0 || results[0].documentId !== frame.documentId ||
+        results[0].result?.status !== "ok" || results[0].result?.final_url !== expected ||
+        !Number.isFinite(crop?.viewport_width) || crop.viewport_width <= 0 ||
+        !Number.isFinite(crop?.viewport_height) || crop.viewport_height <= 0 || !await pinned()) return unavailable;
+    const target = { tabId: entry.id };
+    await chrome.debugger.attach(target, "1.3");
+    try {
+      const point = { x: Math.round(data.x * crop.viewport_width), y: Math.round(data.y * crop.viewport_height),
+        button: "left", clickCount: 1 };
+      await chrome.debugger.sendCommand(target, "Input.dispatchMouseEvent", { type: "mousePressed", ...point });
+      await chrome.debugger.sendCommand(target, "Input.dispatchMouseEvent", { type: "mouseReleased", ...point });
+    } finally {
+      await chrome.debugger.detach(target);
+    }
+    if (!await pinned()) return unavailable;
+    return { status: "ok", final_url: expected };
+  } catch (_) { return unavailable; }
+}
+
 async function captureAccess() {
   if ((await chrome.storage.local.get("captureEnabled")).captureEnabled !== true) return { status: "capture_disabled", message: "Turn on screenshot access in the Agent Browser popup." };
   if (!await chrome.permissions.contains(captureGrant)) return capturePermissionRequired();
@@ -709,6 +750,8 @@ function validPayload(operation, data) {
   if (operation === "capture_chunk") return only("image_ref", "offset") && typeof data.image_ref === "string" &&
     data.image_ref.length === 36 && validToken(data.image_ref) && Number.isSafeInteger(data.offset) &&
     data.offset >= 0 && data.offset < captureImageLimit;
+  if (operation === "click_at") return only("ref", "expected_url", "x", "y") && validToken(data.ref) &&
+    !!httpURL(data.expected_url) && [data.x, data.y].every(value => Number.isFinite(value) && value >= 0 && value <= 1);
   if (operation === "page") return only("ref", "expected_url", "kind", "selector", "elementRef", "text", "key", "value", "direction", "pixels", "condition", "offset", "raw", "solving") &&
     (!("solving" in data) || data.solving === true) &&
     validToken(data.ref) && !!httpURL(data.expected_url) && pageKinds.has(data.kind) &&
@@ -763,6 +806,7 @@ async function operation(state, { operation, payload, expires }) {
   if (operation === "list") return listTabs(state, expires);
   if (operation === "window_snapshot") return windowSnapshot(state, expires);
   if (operation === "page") return guardedPage(state, payload, expires);
+  if (operation === "click_at") return guardedClickAt(state, payload, expires);
   if (operation === "tab") return tabOperation(state, payload, expires);
   if (operation === "front_open") return frontOpen(state, payload, expires);
   if (operation === "read") return guardedRead(state, payload, expires);
@@ -785,7 +829,7 @@ function withinBudget(response, operation, kind) {
   }
   const { v, id } = response;
   return { v, id, status: response.created || operation === "front_open" ? "open_unconfirmed" :
-    operation === "tab" || (operation === "page" && pageWrites.has(kind)) ? "action_unconfirmed" : "response_too_large" };
+    operation === "tab" || operation === "click_at" || (operation === "page" && pageWrites.has(kind)) ? "action_unconfirmed" : "response_too_large" };
 }
 
 let forgetTab = () => {};
@@ -835,7 +879,7 @@ function connect() {
       result = request?.v === version ? await operation(state, request) : { status: "protocol_mismatch" };
     } catch (_) {
       result = { status: request?.operation === "close" ? "cleanup_unconfirmed" : request?.operation === "front_open" ? "open_unconfirmed" :
-        ["page", "tab"].includes(request?.operation) ? "action_unconfirmed" : "browser_error" };
+        ["page", "tab", "click_at"].includes(request?.operation) ? "action_unconfirmed" : "browser_error" };
     }
     const response = withinBudget({ v: version, id, ...result }, request?.operation, request?.payload?.kind);
     if (port === connection) connection.postMessage(response);

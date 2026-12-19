@@ -76,6 +76,8 @@ function httpURL(value) {
   } catch (_) { return null; }
 }
 
+const normalized = value => typeof value === "number" && Number.isFinite(value) && value >= 0 && value <= 1;
+
 function validPayload(operation, data) {
   if (!data || typeof data !== "object" || Array.isArray(data)) return false;
   const only = (...keys) => Object.keys(data).every(key => keys.includes(key));
@@ -98,6 +100,8 @@ function validPayload(operation, data) {
   if (operation === "capture_chunk") return only("image_ref", "offset") &&
     typeof data.image_ref === "string" && data.image_ref.length === 32 && requestID.test(data.image_ref) &&
     isID(data.offset) && data.offset < imageLimit;
+  if (operation === "click_at") return pinned() && only("ref", "expected_url", "x", "y") &&
+    normalized(data.x) && normalized(data.y);
   if (operation === "page") {
     const fields = pageFields.get(data.kind);
     const sizes = {selector: 1000, elementRef: 256, text: 4000, key: 32, value: 1000, direction: 8, condition: 8};
@@ -579,6 +583,36 @@ async function read(data, expires) {
   return {...result, final_url: expected};
 }
 
+function windowGeometry() {
+  return {screenX: window.screenX, screenY: window.screenY, outerHeight: window.outerHeight,
+    innerHeight: window.innerHeight, innerWidth: window.innerWidth};
+}
+
+// Compute the absolute screen point (Quartz global points) for a normalized viewport
+// coordinate. The native host posts the trusted CGEvent; this returns the coordinates.
+async function clickAt(data, expires) {
+  const pin = await pinDocument(data, expires);
+  if (pin.status) return pin;
+  const {script, frame, expected} = pin;
+  if (!stillPinned(pin)) return changed(undefined, "pin_lost_before_run");
+  let results;
+  try { results = await script(frame.documentId, windowGeometry); }
+  catch (_) { return {status: "action_unavailable"}; }
+  const post = await checkPin(pin);
+  if (post.status) return post;
+  const geometry = pinnedResult(results, frame);
+  if (!stillPinned(pin)) return changed(undefined, "pin_lost_after");
+  if (!geometry || !Number.isFinite(geometry.screenX) || !Number.isFinite(geometry.screenY) ||
+      !Number.isFinite(geometry.outerHeight) || !Number.isFinite(geometry.innerHeight) ||
+      !Number.isFinite(geometry.innerWidth) || geometry.innerWidth <= 0 || geometry.innerHeight <= 0) {
+    return {status: "action_unavailable"};
+  }
+  const x = geometry.screenX + data.x * geometry.innerWidth;
+  const y = geometry.screenY + (geometry.outerHeight - geometry.innerHeight) + data.y * geometry.innerHeight;
+  if (!Number.isFinite(x) || !Number.isFinite(y)) return {status: "action_unavailable"};
+  return {status: "ok", final_url: expected, x, y};
+}
+
 async function find({url, include_private}, expires) {
   const selection = selectionEpoch;
   const target = httpURL(url);
@@ -1024,7 +1058,7 @@ function uncertainStatus(operation, payload) {
   if (operation === "qualify_window") return "unconfirmed";
   if (operation === "open") return "open_unconfirmed";
   if (operation === "close") return "cleanup_unconfirmed";
-  if (operation === "tab" || operation === "front_open" || operation === "run_background_js" || (operation === "page" && pageWrites.has(payload?.kind))) return "action_unconfirmed";
+  if (operation === "tab" || operation === "front_open" || operation === "run_background_js" || operation === "click_at" || (operation === "page" && pageWrites.has(payload?.kind))) return "action_unconfirmed";
   return null;
 }
 
@@ -1048,6 +1082,7 @@ async function execute(request, armID, authorize, handback) {
   if (operation === "tab") return tabOperation(payload, expires);
   if (operation === "capture") return capture(payload, expires);
   if (operation === "capture_chunk") return captureChunk(payload);
+  if (operation === "click_at") return clickAt(payload, expires);
   if (operation === "front_open") return frontOpen(payload, expires);
   if (operation === "read") return read(payload, expires);
   if (operation === "close") return closeOwned(payload, expires);

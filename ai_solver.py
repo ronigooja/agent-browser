@@ -1,7 +1,7 @@
 """Silent AI-assisted solving of human-verification challenges.
 
-Drives the existing browser backend operations (activate, capture, page, read)
-and calls a configured OpenAI-compatible vision model to decide the next action.
+Drives the existing browser backend operations (activate, capture, read, click_at)
+and calls a configured OpenAI-compatible vision model to decide where to click.
 
 The solver is only active when a model is configured (``~/.config/agent-browser/
 config.json``). When it is not configured, or when it cannot solve a challenge
@@ -21,23 +21,16 @@ import urllib.request
 from pathlib import Path
 
 from browser_capture import CaptureError, collect
-from browser_policy import page_output, result, sanitized_url
+from browser_policy import page_output, result
 
 DEFAULT_CONFIG_PATH = Path("~/.config/agent-browser/config.json").expanduser()
 
 SYSTEM_PROMPT = (
-    "You are an assistant operating a web browser to complete a human-verification "
-    "challenge (CAPTCHA or Cloudflare). You are given a screenshot of the current page "
-    "and a list of interactive elements with CSS selectors and visible text. Respond with "
-    "exactly one JSON object describing the next small action. Use one of these forms: "
-    '{"action":"click","selector":"<css selector>"}, '
-    '{"action":"fill","selector":"<css selector>","text":"<text>"}, '
-    '{"action":"press","key":"<key>"}, '
-    '{"action":"done"}, '
-    '{"action":"unsolvable"}. '
-    "Choose the smallest action that advances the verification. If the challenge is "
-    "already solved, return done. If you cannot determine a next step, return unsolvable. "
-    "Return only the JSON object, with no commentary."
+    "You are a browser automation assistant. You are shown a screenshot of a web page. "
+    "Reply with a single JSON object giving the normalized coordinates of the point to "
+    "click: {\"x\":0.5,\"y\":0.5}, where x is horizontal 0..1 (left to right) and y is "
+    "vertical 0..1 (top to bottom). If there is nothing meaningful to click, reply "
+    "{\"action\":\"unsolvable\"}. Return only the JSON object, with no commentary."
 )
 
 # A read that resolves to one of these is still settling or challenged; keep trying.
@@ -47,10 +40,6 @@ PROGRESS = frozenset((
 ))
 
 SETTLE_POLLS = 6
-
-TURNSTILE_SELECTORS = (
-    'input[type="checkbox"]', ".cf-turnstile", "#cf-turnstile", ".turnstile", ".g-recaptcha-checkbox",
-)
 
 
 class AISolver:
@@ -69,8 +58,23 @@ class AISolver:
         if not isinstance(ai, dict):
             return None
         base_url, api_key, model = ai.get("base_url"), ai.get("api_key"), ai.get("model")
+        key_file = ai.get("api_key_file")
+        if not (isinstance(api_key, str) and api_key.strip()) and isinstance(key_file, str) and key_file.strip():
+            try:
+                api_key = Path(key_file.strip()).expanduser().read_text(encoding="utf-8")
+            except (OSError, ValueError):
+                return None
         if not all(isinstance(value, str) and value.strip() for value in (base_url, api_key, model)):
             return None
+        fallbacks = ai.get("fallback_models", [])
+        if isinstance(fallbacks, str):
+            fallbacks = [fallbacks]
+        if not isinstance(fallbacks, list):
+            fallbacks = []
+        models = [model.strip()]
+        for name in fallbacks:
+            if isinstance(name, str) and name.strip() and name.strip() not in models:
+                models.append(name.strip())
         base_url = base_url.strip().rstrip("/")
         if base_url.endswith("/chat/completions"):
             base_url = base_url[: -len("/chat/completions")]
@@ -85,7 +89,8 @@ class AISolver:
         return {
             "base_url": base_url,
             "api_key": api_key.strip(),
-            "model": model.strip(),
+            "model": models[0],
+            "models": models,
             "max_attempts": clamp(ai.get("max_attempts"), 1, 20, 5),
             "timeout_seconds": clamp(ai.get("timeout_seconds"), 5, 120, 30),
         }
@@ -117,21 +122,14 @@ class AISolver:
         """
         if not self.enabled:
             return None
-        if challenge_type == "turnstile":
-            self._direct_click(service, browser, ref, expected_url)
-            solved, status = self._settle(service, browser, ref, expected_url)
-            if solved is not None or status not in PROGRESS:
-                return solved
         for _ in range(self.config["max_attempts"]):
             png = self._capture(service, browser, ref, expected_url)
             if png is None:
                 return None
-            elements = self._snapshot(service, browser, ref, expected_url)
-            action = self._decide(png, elements, expected_url, challenge_type)
-            if action is None or action.get("action") in (None, "unsolvable"):
+            action = self._decide(png)
+            if action is None or action.get("action") == "unsolvable":
                 return None
-            if action.get("action") != "done":
-                self._perform(service, browser, ref, expected_url, action)
+            self._click_at(service, browser, ref, expected_url, action["x"], action["y"])
             solved, status = self._settle(service, browser, ref, expected_url)
             if solved is not None or status not in PROGRESS:
                 return solved
@@ -164,24 +162,43 @@ class AISolver:
             return None, status
         return (result("ok", browser, **fields) if fields is not None else None), "ok"
 
-    def _capture(self, service, browser, ref, expected_url):
-        # Capture needs the tab active in a focused window: activate briefly, then restore.
-        remember = None
+    @staticmethod
+    def _remember_active(service, browser, ref):
+        """Return (ref, url) of the currently active tab if it differs from ``ref``, else None."""
         try:
             listing = service.request(browser, "list", {}, 5)
         except Exception:
-            listing = None
+            return None
         if isinstance(listing, dict) and listing.get("status") == "ok" and isinstance(listing.get("tabs"), list):
             for tab in listing["tabs"]:
                 if (isinstance(tab, dict) and tab.get("active") is True and tab.get("ref") != ref
                         and isinstance(tab.get("ref"), str) and isinstance(tab.get("url"), str)):
-                    remember = (tab["ref"], tab["url"])
-                    break
+                    return (tab["ref"], tab["url"])
+        return None
+
+    @staticmethod
+    def _restore(service, browser, remember):
+        if remember is None:
+            return
+        try:
+            service.request(browser, "tab", {"ref": remember[0], "expected_url": remember[1], "kind": "activate"}, 5)
+        except Exception:
+            pass
+
+    def _activate(self, service, browser, ref, expected_url):
         try:
             activated = service.request(browser, "tab", {"ref": ref, "expected_url": expected_url,
                                                          "solving": True, "kind": "activate"}, 5)
-            if not isinstance(activated, dict) or activated.get("status") != "ok":
-                return None
+        except Exception:
+            return False
+        return isinstance(activated, dict) and activated.get("status") == "ok"
+
+    def _capture(self, service, browser, ref, expected_url):
+        # Capture needs the tab active in a focused window: activate briefly, then restore.
+        remember = self._remember_active(service, browser, ref)
+        if not self._activate(service, browser, ref, expected_url):
+            return None
+        try:
             reply = service.request(browser, "capture", {"ref": ref, "expected_url": expected_url, "solving": True}, 5)
             if not isinstance(reply, dict) or reply.get("status") != "ok":
                 return None
@@ -190,42 +207,18 @@ class AISolver:
         except (CaptureError, ValueError, TypeError, OSError, KeyError):
             return None
         finally:
-            if remember is not None:
-                try:
-                    service.request(browser, "tab", {"ref": remember[0], "expected_url": remember[1], "kind": "activate"}, 5)
-                except Exception:
-                    pass
+            self._restore(service, browser, remember)
 
-    def _snapshot(self, service, browser, ref, expected_url):
-        reply = self._page(service, browser, ref, expected_url, "snapshot")
-        if isinstance(reply, dict) and reply.get("status") == "ok" and isinstance(reply.get("elements"), list):
-            return reply["elements"][:40]
-        return []
-
-    def _direct_click(self, service, browser, ref, expected_url):
-        for selector in TURNSTILE_SELECTORS:
-            reply = self._page(service, browser, ref, expected_url, "click", selector=selector)
-            if isinstance(reply, dict) and reply.get("status") == "ok":
-                return
-
-    def _decide(self, png, elements, expected_url, challenge_type):
-        context = {
-            "url": sanitized_url(expected_url) or expected_url,
-            "challenge_type": challenge_type,
-            "elements": elements,
-        }
-        try:
-            context_text = json.dumps(context, ensure_ascii=True, separators=(",", ":"))
-        except (TypeError, ValueError):
-            context_text = json.dumps({"url": expected_url, "challenge_type": challenge_type})
-        user = [
-            {"type": "text", "text": "Page: " + context_text},
-            {"type": "image_url", "image_url": {"url": "data:image/png;base64," + base64.b64encode(png).decode("ascii")}},
-        ]
-        raw = self._chat([{"role": "system", "content": SYSTEM_PROMPT}, {"role": "user", "content": user}])
-        if raw is None:
-            return None
-        return self._parse_action(raw)
+    def _decide(self, png):
+        user = [{"type": "image_url", "image_url": {"url": "data:image/png;base64," + base64.b64encode(png).decode("ascii")}}]
+        messages = [{"role": "system", "content": SYSTEM_PROMPT}, {"role": "user", "content": user}]
+        # Fall back to the next model when a model fails or returns no usable action.
+        for model in self.config.get("models", [self.config["model"]]):
+            raw = self._chat(messages, model)
+            action = self._parse_action(raw) if raw is not None else None
+            if action is not None:
+                return action
+        return None
 
     @staticmethod
     def _parse_action(raw):
@@ -247,32 +240,38 @@ class AISolver:
                 data = json.loads(text[start:end + 1])
             except ValueError:
                 return None
-        if not isinstance(data, dict) or not isinstance(data.get("action"), str):
+        if not isinstance(data, dict):
             return None
-        return data
+        if data.get("action") == "unsolvable":
+            return {"action": "unsolvable"}
 
-    @staticmethod
-    def _page(service, browser, ref, expected_url, kind, **fields):
-        """Run a page operation on the challenge page; ``solving`` bypasses the challenge gate."""
+        def number(value):
+            return isinstance(value, (int, float)) and not isinstance(value, bool)
+
+        x, y = data.get("x"), data.get("y")
+        if number(x) and number(y) and 0 <= x <= 1 and 0 <= y <= 1:
+            return {"action": "click", "x": float(x), "y": float(y)}
+        return None
+
+    def _click_at(self, service, browser, ref, expected_url, x, y):
+        # The trusted click needs the tab's window frontmost on Safari (and is harmless on Chrome):
+        # activate briefly, dispatch, then restore.
+        remember = self._remember_active(service, browser, ref)
+        if not self._activate(service, browser, ref, expected_url):
+            return False
         try:
-            return service.request(browser, "page", {"ref": ref, "expected_url": expected_url,
-                                                     "solving": True, "kind": kind, **fields}, 5)
+            reply = service.request(browser, "click_at", {"ref": ref, "expected_url": expected_url,
+                                                          "x": x, "y": y}, 5)
+            return isinstance(reply, dict) and reply.get("status") == "ok"
         except Exception:
-            return None
+            return False
+        finally:
+            self._restore(service, browser, remember)
 
-    def _perform(self, service, browser, ref, expected_url, action):
-        kind = action.get("action")
-        if kind == "click" and isinstance(action.get("selector"), str):
-            self._page(service, browser, ref, expected_url, "click", selector=action["selector"])
-        elif kind == "fill" and isinstance(action.get("selector"), str) and isinstance(action.get("text"), str):
-            self._page(service, browser, ref, expected_url, "fill", selector=action["selector"], text=action["text"])
-        elif kind == "press" and isinstance(action.get("key"), str):
-            self._page(service, browser, ref, expected_url, "press", key=action["key"])
-
-    def _chat(self, messages):
+    def _chat(self, messages, model=None):
         cfg = self.config
         url = cfg["base_url"] + "/chat/completions"
-        body = json.dumps({"model": cfg["model"], "messages": messages}).encode("utf-8")
+        body = json.dumps({"model": model or cfg["model"], "messages": messages}).encode("utf-8")
         request = urllib.request.Request(
             url, data=body, method="POST",
             headers={"Content-Type": "application/json", "Authorization": "Bearer " + cfg["api_key"]},

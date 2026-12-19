@@ -66,6 +66,24 @@ class ConfigTests(unittest.TestCase):
         self.assertEqual(solver.config["max_attempts"], 20)
         self.assertEqual(solver.config["timeout_seconds"], 5)
 
+    def test_api_key_file_and_fallback_models(self):
+        with tempfile.TemporaryDirectory() as directory:
+            key = Path(directory) / "key"
+            key.write_text("secret\n")
+            solver = AISolver(config={"base_url": "https://x/v1", "api_key_file": str(key), "model": "a",
+                                      "fallback_models": ["b", "a", ""]})
+            self.assertEqual(solver.config["api_key"], "secret")
+            self.assertEqual(solver.config["models"], ["a", "b"])
+            self.assertFalse(AISolver(config={"base_url": "https://x/v1", "api_key_file": str(key) + ".missing",
+                                              "model": "a"}).enabled)
+
+    def test_falls_back_to_next_model(self):
+        solver = AISolver(config=ai_config(model="a", fallback_models=["b"]))
+        replies = {"a": None, "b": '{"x":0.5,"y":0.5}'}
+        with mock.patch.object(solver, "_chat", side_effect=lambda messages, model: replies[model]) as chat:
+            self.assertEqual(solver._decide(make_png()), {"action": "click", "x": 0.5, "y": 0.5})
+        self.assertEqual([call.args[1] for call in chat.call_args_list], ["a", "b"])
+
     def test_loads_from_file(self):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "config.json"
@@ -80,6 +98,15 @@ class ConfigTests(unittest.TestCase):
 
 
 class ResolveTests(unittest.TestCase):
+    def test_parse_action(self):
+        self.assertEqual(AISolver._parse_action('{"x":0.5,"y":0.25}'), {"action": "click", "x": 0.5, "y": 0.25})
+        self.assertEqual(AISolver._parse_action('{"action":"unsolvable"}'), {"action": "unsolvable"})
+        self.assertEqual(AISolver._parse_action('```json\n{"x":0.5,"y":0.5}\n```'), {"action": "click", "x": 0.5, "y": 0.5})
+        self.assertIsNone(AISolver._parse_action('{"x":1.5,"y":0.5}'))
+        self.assertIsNone(AISolver._parse_action('{"x":0.5}'))
+        self.assertIsNone(AISolver._parse_action('{"action":"done"}'))
+        self.assertIsNone(AISolver._parse_action('not json'))
+
     def test_disabled_returns_none_without_calls(self):
         service = FakeService()
         self.assertIsNone(AISolver(config={}).resolve(service, "chrome", "ref", "https://e.com/", "turnstile"))
@@ -90,51 +117,38 @@ class ResolveTests(unittest.TestCase):
             "list": {"status": "ok", "tabs": []},
             "tab": {"status": "ok"},
             "capture": {"status": "ok", "image": PNG},
-            "page": {"status": "ok", "elements": []},
             "read": {"status": "verification_required"},
         })
         solver = AISolver(config=ai_config(max_attempts=1))
         with mock.patch.object(solver, "_chat", return_value=None):
             self.assertIsNone(solver.resolve(service, "chrome", "ref", "https://e.com/", "recaptcha"))
 
-    def test_successful_solve(self):
+    def test_successful_solve_dispatches_click_at(self):
         service = FakeService({
             "list": {"status": "ok", "tabs": []},
             "tab": {"status": "ok"},
             "capture": {"status": "ok", "image": PNG},
-            "page": {"status": "ok", "elements": [{"ref": "r1", "tag": "button", "text": "Verify"}]},
             "read": {"status": "ok", "text": "Hello", "title": "T", "final_url": "https://e.com/", "truncated": False},
         })
         solver = AISolver(config=ai_config(max_attempts=1))
-        with mock.patch.object(solver, "_chat", return_value='{"action":"click","selector":"#go"}') as chat:
+        with mock.patch.object(solver, "_chat", return_value='{"x":0.5,"y":0.4}') as chat:
             result = solver.resolve(service, "chrome", "ref", "https://e.com/", "recaptcha")
         self.assertIsNotNone(result)
         self.assertEqual(result["status"], "ok")
         self.assertEqual(result["text"], "Hello")
         chat.assert_called_once()
-
-    def test_turnstile_direct_click_skips_ai(self):
-        service = FakeService({
-            "page": {"status": "ok"},
-            "read": {"status": "ok", "text": "Solved", "title": "T", "final_url": "https://e.com/", "truncated": False},
-        })
-        solver = AISolver(config=ai_config(max_attempts=1))
-        with mock.patch.object(solver, "_chat", return_value='{"action":"unsolvable"}') as chat:
-            result = solver.resolve(service, "chrome", "ref", "https://e.com/", "turnstile")
-        self.assertEqual(result["status"], "ok")
-        chat.assert_not_called()
-        self.assertEqual(service.calls[0][0], "page")
+        clicks = [call for call in service.calls if call[0] == "click_at"]
+        self.assertEqual(clicks[0][1], {"ref": "ref", "expected_url": "https://e.com/", "x": 0.5, "y": 0.4})
 
     def test_gives_up_after_max_attempts(self):
         service = FakeService({
             "list": {"status": "ok", "tabs": []},
             "tab": {"status": "ok"},
             "capture": {"status": "ok", "image": PNG},
-            "page": {"status": "ok", "elements": []},
             "read": {"status": "verification_required"},
         })
         solver = AISolver(config=ai_config(max_attempts=2))
-        with mock.patch.object(solver, "_chat", return_value='{"action":"click","selector":"#go"}') as chat:
+        with mock.patch.object(solver, "_chat", return_value='{"x":0.5,"y":0.5}') as chat:
             result = solver.resolve(service, "chrome", "ref", "https://e.com/", "recaptcha")
         self.assertIsNone(result)
         self.assertEqual(chat.call_count, 2)
